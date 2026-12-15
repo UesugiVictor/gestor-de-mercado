@@ -115,6 +115,48 @@ func TestSugestaoIALimpaAoConfirmar(t *testing.T) {
 	}
 }
 
+func TestConfirmarCriaProdutoSugeridoPelaIA(t *testing.T) {
+	s, cat := montar(t)
+	id, err := s.Criar(Compra{Data: "2026-12-14T10:00", Origem: "qrcode", Status: "review", TotalCentavos: 1040,
+		Itens: []Item{
+			{NomeBruto: "LEIT INT PIRAC 1L", Quantidade: 2, Unidade: "un", PrecoUnitarioCentavos: 520, TotalCentavos: 1040,
+				CategoriaID: 3, SugestaoIA: true, NovoProdutoNome: "Leite Integral Piracanjuba 1L"},
+			{NomeBruto: "LEIT INT PIRAC 1L", Quantidade: 1, Unidade: "un", PrecoUnitarioCentavos: 520, TotalCentavos: 520,
+				CategoriaID: 3, SugestaoIA: true, NovoProdutoNome: "Leite Integral Piracanjuba 1L"},
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Obter(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Itens[0].NovoProdutoNome == "" {
+		t.Fatal("proposta de produto não persistiu no rascunho")
+	}
+	if err := s.Confirmar(c); err != nil {
+		t.Fatal(err)
+	}
+	// Um produto só (as duas linhas compartilham a proposta), com alias aprendido.
+	prods, err := cat.ListarProdutos("")
+	if err != nil || len(prods) != 1 {
+		t.Fatalf("produtos = %d (%v), esperava 1", len(prods), err)
+	}
+	if prods[0].Nome != "Leite Integral Piracanjuba 1L" || prods[0].CategoriaID != 3 {
+		t.Fatalf("produto criado errado: %+v", prods[0])
+	}
+	pid, _ := cat.ProdutoPorAlias("LEIT INT PIRAC 1L")
+	if pid != prods[0].ID {
+		t.Fatal("alias não apontou para o produto criado")
+	}
+	c2, _ := s.Obter(id)
+	for _, it := range c2.Itens {
+		if it.ProdutoID != prods[0].ID || it.NovoProdutoNome != "" || it.SugestaoIA {
+			t.Fatalf("item não resolvido após confirmar: %+v", it)
+		}
+	}
+}
+
 func TestExcluirRemoveItens(t *testing.T) {
 	s, _ := montar(t)
 	id, err := s.Criar(Compra{Data: "2026-12-10T18:30", Origem: "manual", TotalCentavos: 100,

@@ -27,6 +27,7 @@ type Item struct {
 	CategoriaNome         string  `json:"categoria_nome"`
 	Cor                   string  `json:"cor"`
 	SugestaoIA            bool    `json:"sugestao_ia"` // sugestão não confirmada pelo usuário
+	NovoProdutoNome       string  `json:"novo_produto_nome"` // nome canônico proposto pela IA; criado ao confirmar
 }
 
 type Compra struct {
@@ -161,9 +162,9 @@ func (s *Servico) Criar(c Compra) (int64, error) {
 			prod = i.ProdutoID
 		}
 		if _, err := tx.Exec(`INSERT INTO items
-			(purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents, category_id, sugestao_ia)
-			VALUES (?,?,?,?,?,?,?,?,?)`,
-			id, prod, i.NomeBruto, i.Quantidade, i.Unidade, i.PrecoUnitarioCentavos, i.TotalCentavos, cat, i.SugestaoIA); err != nil {
+			(purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents, category_id, sugestao_ia, novo_produto_nome)
+			VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			id, prod, i.NomeBruto, i.Quantidade, i.Unidade, i.PrecoUnitarioCentavos, i.TotalCentavos, cat, i.SugestaoIA, i.NovoProdutoNome); err != nil {
 			return 0, err
 		}
 	}
@@ -189,7 +190,8 @@ func (s *Servico) Obter(id int64) (Compra, error) {
 	c.Itens = []Item{}
 	rows, err := s.C.Query(`SELECT i.id, i.purchase_id, COALESCE(i.product_id,0), COALESCE(pr.canonical_name,''),
 		i.raw_name, i.quantity, i.unit, i.unit_price_cents, i.total_cents,
-		COALESCE(i.category_id, pr.category_id, 0), COALESCE(c.name,''), COALESCE(c.color,''), i.sugestao_ia
+		COALESCE(i.category_id, pr.category_id, 0), COALESCE(c.name,''), COALESCE(c.color,''), i.sugestao_ia,
+		i.novo_produto_nome
 		FROM items i
 		LEFT JOIN products pr ON pr.id = i.product_id
 		LEFT JOIN categories c ON c.id = COALESCE(i.category_id, pr.category_id)
@@ -201,7 +203,8 @@ func (s *Servico) Obter(id int64) (Compra, error) {
 	for rows.Next() {
 		var i Item
 		if err := rows.Scan(&i.ID, &i.CompraID, &i.ProdutoID, &i.ProdutoNome, &i.NomeBruto, &i.Quantidade,
-			&i.Unidade, &i.PrecoUnitarioCentavos, &i.TotalCentavos, &i.CategoriaID, &i.CategoriaNome, &i.Cor, &i.SugestaoIA); err != nil {
+			&i.Unidade, &i.PrecoUnitarioCentavos, &i.TotalCentavos, &i.CategoriaID, &i.CategoriaNome, &i.Cor, &i.SugestaoIA,
+			&i.NovoProdutoNome); err != nil {
 			return c, err
 		}
 		c.Itens = append(c.Itens, i)
@@ -245,6 +248,39 @@ func (s *Servico) Confirmar(c Compra) error {
 	if c.TotalCentavos == 0 {
 		c.TotalCentavos = totalDosItens(c.Itens)
 	}
+	// Produtos sugeridos pela IA nascem AQUI, na confirmação (aprovação humana), antes da tx:
+	// o catálogo usa a mesma conexão única e travaria dentro dela. Quase-duplicatas de nome
+	// exato já existente viram vínculo, não produto novo.
+	criados := map[string]int64{}
+	for i := range c.Itens {
+		it := &c.Itens[i]
+		if it.ProdutoID != 0 || strings.TrimSpace(it.NovoProdutoNome) == "" {
+			continue
+		}
+		nome := strings.TrimSpace(it.NovoProdutoNome)
+		if id, ok := criados[nome]; ok {
+			it.ProdutoID = id
+			continue
+		}
+		var existente int64
+		err := s.C.QueryRow("SELECT id FROM products WHERE canonical_name=?", nome).Scan(&existente)
+		if err == nil && existente > 0 {
+			it.ProdutoID, criados[nome] = existente, existente
+			continue
+		}
+		if err != sql.ErrNoRows {
+			return err
+		}
+		un := "un"
+		if it.Unidade == "kg" || it.Unidade == "L" {
+			un = it.Unidade
+		}
+		id, err := s.Cat.SalvarProduto(catalogo.Produto{Nome: nome, CategoriaID: it.CategoriaID, Unidade: un})
+		if err != nil {
+			return err
+		}
+		it.ProdutoID, criados[nome] = id, id
+	}
 	tx, err := s.C.Begin()
 	if err != nil {
 		return err
@@ -280,8 +316,8 @@ func (s *Servico) Confirmar(c Compra) error {
 		}
 		// sugestao_ia volta a 0: o usuário revisou e confirmou, não é mais sugestão.
 		if _, err := tx.Exec(`INSERT INTO items
-			(purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents, category_id, sugestao_ia)
-			VALUES (?,?,?,?,?,?,?,?,0)`,
+			(purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents, category_id, sugestao_ia, novo_produto_nome)
+			VALUES (?,?,?,?,?,?,?,?,0,'')`,
 			c.ID, prod, i.NomeBruto, i.Quantidade, i.Unidade, i.PrecoUnitarioCentavos, i.TotalCentavos, cat); err != nil {
 			return err
 		}

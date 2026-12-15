@@ -53,7 +53,11 @@ Sem chave, o app funciona normalmente com entrada manual de compras.
   a conta Google cobra em BRL na taxa dela + impostos — nosso número é estimativa de orçamento).
 - **Kill switch** "Desligar IA completamente" e painel de uso (chamadas/tokens/custo/último erro).
 - O status da IA aparece na revisão e em Configurações: **nada falha em silêncio**.
-- Botão **🤖 Sugerir com IA** re-roda a classificação numa compra já salva.
+- Botão **🤖 Sugerir com IA** re-roda a classificação numa compra já salva com o modelo atual
+  das Configurações (reavaliação: troque o modelo e aperte de novo; sugestões de IA anteriores
+  são limpas, links manuais preservados).
+- Botão **♻️ Reprocessar HTML** re-extrai a compra do HTML bruto salvo com o parser atual
+  (conserta compras importadas por versões antigas, sem reimportar).
 
 ## Onde ficam os dados
 

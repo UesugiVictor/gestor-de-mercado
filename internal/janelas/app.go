@@ -443,6 +443,12 @@ func (a *App) sugerirClassificacao(c *compras.Compra) string {
 		// Só aceita ids que existem no catálogo: a IA não pode inventar produto/categoria.
 		if s.ProdutoID > 0 && prodValidos[s.ProdutoID] {
 			it.ProdutoID = s.ProdutoID
+			it.NovoProdutoNome = ""
+			it.SugestaoIA = true
+			aplicadas++
+		} else if strings.TrimSpace(s.NomeProduto) != "" {
+			// Produto novo proposto: nasce só quando o usuário confirmar a compra.
+			it.NovoProdutoNome = strings.TrimSpace(s.NomeProduto)
 			it.SugestaoIA = true
 			aplicadas++
 		}
@@ -480,6 +486,7 @@ func (a *App) SugerirAgora(id int64) (ResultadoIA, error) {
 		if c.Itens[i].SugestaoIA {
 			c.Itens[i].ProdutoID = 0
 			c.Itens[i].CategoriaID = 0
+			c.Itens[i].NovoProdutoNome = ""
 			c.Itens[i].SugestaoIA = false
 		}
 	}
