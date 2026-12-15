@@ -77,3 +77,59 @@ func (rw rewrite) RoundTrip(r *http.Request) (*http.Response, error) {
 	nova.RequestURI = ""
 	return http.DefaultTransport.RoundTrip(nova)
 }
+
+func TestGeminiUsoSomaThinking(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []any{map[string]any{
+				"content": map[string]any{"parts": []any{map[string]any{"text": `{"sugestoes":[]}`}}},
+			}},
+			"usageMetadata": map[string]any{"promptTokenCount": 100, "candidatesTokenCount": 50, "thoughtsTokenCount": 70},
+		})
+	}))
+	defer srv.Close()
+	g := &Gemini{Chave: "k", Modelo: "teste", HTTP: &http.Client{Transport: rewrite{srv.URL}}}
+	_, uso, err := g.Classificar(context.Background(), PedidoClassificacao{Itens: []string{"X"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uso.TokensEntrada != 100 || uso.TokensSaida != 120 {
+		t.Fatalf("uso = %+v, esperava entrada 100 / saída 120 (50 + 70 de thinking)", uso)
+	}
+}
+
+func TestUsoEstimadoQuandoAPINaoReportaUsage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []any{map[string]any{
+				"content": map[string]any{"parts": []any{map[string]any{"text": `{"sugestoes":[{"nome":"X","categoria_id":1,"produto_id":0}]}`}}},
+			}},
+		})
+	}))
+	defer srv.Close()
+	g := &Gemini{Chave: "k", Modelo: "teste", HTTP: &http.Client{Transport: rewrite{srv.URL}}}
+	_, uso, err := g.Classificar(context.Background(), PedidoClassificacao{Itens: []string{"X"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uso.TokensEntrada == 0 || uso.TokensSaida == 0 {
+		t.Fatalf("chamada Gemini invisível no orçamento: %+v", uso)
+	}
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"content": `{"sugestoes":[{"nome":"X","categoria_id":1,"produto_id":0}]}`}}},
+		})
+	}))
+	defer srv2.Close()
+	o := &OpenAI{BaseURL: srv2.URL, Chave: "k", Modelo: "m"}
+	_, uso2, err := o.Classificar(context.Background(), PedidoClassificacao{Itens: []string{"X"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uso2.TokensEntrada == 0 || uso2.TokensSaida == 0 {
+		t.Fatalf("chamada OpenAI-compatível invisível no orçamento: %+v", uso2)
+	}
+}

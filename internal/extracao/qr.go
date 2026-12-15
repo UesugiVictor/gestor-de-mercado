@@ -16,22 +16,35 @@ import (
 
 // DecodificarQR lê o QR da foto LOCALMENTE (gozxing, puro Go): sem IA, sem rede, custo zero.
 func DecodificarQR(imagem []byte) (string, error) {
-	img, _, err := image.Decode(bytes.NewReader(imagem))
-	if err != nil {
-		return "", fmt.Errorf("não consegui abrir a imagem: %w", err)
-	}
-	bmp, err := gozxing.NewBinaryBitmapFromImage(img)
-	if err != nil {
-		return "", err
-	}
-	reader := qrcode.NewQRCodeReader()
-	res, err := reader.Decode(bmp, map[gozxing.DecodeHintType]interface{}{
-		gozxing.DecodeHintType_TRY_HARDER: true,
+	return comRecover(func() (string, error) {
+		img, _, err := image.Decode(bytes.NewReader(imagem))
+		if err != nil {
+			return "", fmt.Errorf("não consegui abrir a imagem: %w", err)
+		}
+		bmp, err := gozxing.NewBinaryBitmapFromImage(img)
+		if err != nil {
+			return "", err
+		}
+		reader := qrcode.NewQRCodeReader()
+		res, err := reader.Decode(bmp, map[gozxing.DecodeHintType]interface{}{
+			gozxing.DecodeHintType_TRY_HARDER: true,
+		})
+		if err != nil {
+			return "", fmt.Errorf("QR não legível nesta foto")
+		}
+		return res.GetText(), nil
 	})
-	if err != nil {
-		return "", fmt.Errorf("QR não legível nesta foto")
-	}
-	return res.GetText(), nil
+}
+
+// comRecover converte panic do decodificador (foto corrompida) em erro: um crash do
+// gozxing não pode derrubar o app inteiro.
+func comRecover(f func() (string, error)) (texto string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			texto, err = "", fmt.Errorf("o leitor de QR travou nesta foto (%v); tente outra foto", r)
+		}
+	}()
+	return f()
 }
 
 type PayloadQR struct {

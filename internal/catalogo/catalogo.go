@@ -83,6 +83,13 @@ func (s *Servico) ExcluirCategoria(id int64) error {
 	if emUso > 0 {
 		return fmt.Errorf("esta categoria tem %d produto(s); mova-os antes de excluir", emUso)
 	}
+	var emItens int
+	if err := s.C.QueryRow("SELECT COUNT(*) FROM items WHERE category_id=?", id).Scan(&emItens); err != nil {
+		return err
+	}
+	if emItens > 0 {
+		return fmt.Errorf("esta categoria está em %d item(ns) de compra; reclassifique-os antes de excluir", emItens)
+	}
 	_, err := s.C.Exec("DELETE FROM categories WHERE id=?", id)
 	return err
 }
@@ -139,6 +146,32 @@ func (s *Servico) MercadoPorNome(nome string) (int64, error) {
 		return 0, err
 	}
 	return s.SalvarMercado(Mercado{Nome: nome})
+}
+
+// MercadoPorCNPJ acha o mercado pelo CNPJ (só dígitos), ou 0 se desconhecido.
+func (s *Servico) MercadoPorCNPJ(cnpj string) (int64, error) {
+	var id int64
+	err := s.C.QueryRow("SELECT id FROM stores WHERE cnpj=?", cnpj).Scan(&id)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return id, err
+}
+
+// MercadoPorNota prefere o CNPJ (estável entre grafias de nome) e completa o CNPJ de
+// mercado já conhecido pelo nome quando a nota o traz.
+func (s *Servico) MercadoPorNota(nome, cnpj string) (int64, error) {
+	if cnpj != "" {
+		if id, err := s.MercadoPorCNPJ(cnpj); err == nil && id > 0 {
+			return id, nil
+		}
+	}
+	id, err := s.MercadoPorNome(nome)
+	if err != nil || id == 0 || cnpj == "" {
+		return id, err
+	}
+	_, _ = s.C.Exec("UPDATE stores SET cnpj=? WHERE id=? AND cnpj IS NULL", cnpj, id)
+	return id, nil
 }
 
 func (s *Servico) ListarProdutos(busca string) ([]Produto, error) {
@@ -251,7 +284,9 @@ func (s *Servico) ListarAliases(produtoID int64) ([]string, error) {
 }
 
 // AprenderAlias associa o nome cru (normalizado) ao produto. É o aprendizado do app:
-// cada correção na revisão vale para todas as próximas notas.
+// cada correção na revisão vale para todas as próximas notas. Se o alias já apontava
+// para outro produto, a correção mais recente vence (reaponta): só chega aqui ação
+// humana — revisão confirmada ou edição do catálogo.
 func (s *Servico) AprenderAlias(produtoID int64, nomeBruto, origem string) error {
 	a := Normalizar(nomeBruto)
 	if a == "" || produtoID <= 0 {
@@ -260,8 +295,31 @@ func (s *Servico) AprenderAlias(produtoID int64, nomeBruto, origem string) error
 	if origem == "" {
 		origem = "manual"
 	}
-	_, err := s.C.Exec("INSERT OR IGNORE INTO product_aliases (alias, product_id, source) VALUES (?,?,?)", a, produtoID, origem)
+	_, err := s.C.Exec(`INSERT INTO product_aliases (alias, product_id, source) VALUES (?,?,?)
+		ON CONFLICT(alias) DO UPDATE SET product_id=excluded.product_id, source=excluded.source`, a, produtoID, origem)
 	return err
+}
+
+// ProdutoPorNomeOuCriar devolve o id do produto com esse nome canônico exato, criando-o se
+// não existir. O upsert com RETURNING torna a corrida entre duas confirmações inofensiva:
+// a segunda recebe o id da primeira em vez de criar duplicata (exige o índice único de 006).
+func (s *Servico) ProdutoPorNomeOuCriar(nome string, categoriaID int64, unidade string) (int64, error) {
+	nome = strings.TrimSpace(nome)
+	if nome == "" {
+		return 0, fmt.Errorf("o produto precisa de um nome")
+	}
+	if unidade == "" {
+		unidade = "un"
+	}
+	var cat any
+	if categoriaID > 0 {
+		cat = categoriaID
+	}
+	var id int64
+	err := s.C.QueryRow(`INSERT INTO products (canonical_name, category_id, default_unit) VALUES (?,?,?)
+		ON CONFLICT(canonical_name) DO UPDATE SET canonical_name=excluded.canonical_name
+		RETURNING id`, nome, cat, unidade).Scan(&id)
+	return id, err
 }
 
 // ProdutoPorAlias devolve o produto do nome cru, ou 0 se desconhecido.

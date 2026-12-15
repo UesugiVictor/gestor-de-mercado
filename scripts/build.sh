@@ -31,7 +31,7 @@ app="dist/Gestor de Mercado.app"
 echo "Gerando $app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp recursos/iconfile.icns "$app/Contents/Resources/"
-CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -trimpath -tags desktop,production \
+CGO_ENABLED=1 GOOS=darwin GOARCH="$(go env GOARCH)" go build -trimpath -tags desktop,production \
 	-ldflags "-w -s -X main.versao=$versao" -o "$app/Contents/MacOS/gestor-de-mercado" ./cmd/gestor
 numero="${versao#v}"
 sed "s#<string>0.0.0</string>#<string>$numero</string>#" recursos/Info.plist > "$app/Contents/Info.plist"

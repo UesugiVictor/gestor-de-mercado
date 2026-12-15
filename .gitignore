@@ -1,4 +1,4 @@
-dist/
+/dist/
 build/bin/
 node_modules/
 *.db

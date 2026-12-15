@@ -73,3 +73,28 @@ func TestResumoDoMesEPrecoNormalizado(t *testing.T) {
 		t.Fatalf("meses: %v %v", meses, err)
 	}
 }
+
+func TestResumoDoMesIncluiDescontos(t *testing.T) {
+	d, err := banco.Abrir(filepath.Join(t.TempDir(), "dados.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Fechar()
+	comp := &compras.Servico{C: d.C, Cat: &catalogo.Servico{C: d.C}}
+	ana := &Servico{C: d.C}
+	// Nota paga 1000 com itens somando 1200: desconto de 200 registrado.
+	_, err = comp.Criar(compras.Compra{
+		Data: "2026-12-05T10:00", Origem: "qrcode", Status: "confirmed", TotalCentavos: 1000,
+		Itens: []compras.Item{{NomeBruto: "A", Quantidade: 1, TotalCentavos: 1200}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := ana.ResumoDoMes("2026-12")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.TotalCentavos != 1000 || r.DescontoCentavos != 200 {
+		t.Fatalf("resumo: total=%d desconto=%d, esperava 1000/200", r.TotalCentavos, r.DescontoCentavos)
+	}
+}

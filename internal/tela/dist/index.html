@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gestor de Mercado</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="20" r="1.4"/><circle cx="17" cy="20" r="1.4"/><path d="M3 4h2l2.4 11.2a1 1 0 0 0 1 .8h8.9a1 1 0 0 0 1-.8L20 8H6"/></svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">Gestor de Mercado</div>
+          <div class="brand-sub">Compras pela foto da nota</div>
+        </div>
+      </div>
+      <nav class="nav-menu">
+        <button class="nav-btn active" data-page="principal" onclick="switchPage('principal')">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/></svg>
+          <span>Principal</span>
+        </button>
+        <button class="nav-btn" data-page="compras" onclick="switchPage('compras')">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+          <span>Compras</span>
+          <span id="badge-revisao" class="badge-nav" style="display:none"></span>
+        </button>
+        <button class="nav-btn" data-page="produtos" onclick="switchPage('produtos')">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+          <span>Produtos</span>
+        </button>
+        <button class="nav-btn" data-page="mercados" onclick="switchPage('mercados')">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18"/><path d="M5 21V7l7-4 7 4v14"/><path d="M9 21v-6h6v6"/></svg>
+          <span>Mercados</span>
+        </button>
+        <button class="nav-btn" data-page="configuracoes" onclick="switchPage('configuracoes')">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+          <span>Configurações</span>
+        </button>
+      </nav>
+      <div class="sidebar-foot" id="sidebar-versao"></div>
+    </aside>
+
+    <main class="content">
+      <!-- PRINCIPAL -->
+      <section class="page active" id="page-principal">
+        <div class="page-head">
+          <h1>Principal</h1>
+          <select id="dash-mes" class="input"></select>
+        </div>
+        <div class="cards" id="dash-cards"></div>
+        <div class="panel">
+          <h2>Gastos por categoria</h2>
+          <div id="dash-barras" class="barras"></div>
+          <div id="dash-desconto" class="muted" style="display:none;margin-top:8px"></div>
+        </div>
+        <div class="panel">
+          <h2>Últimas compras do mês</h2>
+          <div id="dash-ultimas"></div>
+        </div>
+      </section>
+
+      <!-- COMPRAS -->
+      <section class="page" id="page-compras">
+        <div class="page-head">
+          <h1>Compras</h1>
+          <div class="acoes">
+            <select id="compras-mes" class="input" onchange="carregarCompras()"></select>
+            <button class="btn" onclick="novaCompraManual()">+ Nova compra manual</button>
+            <button class="btn" onclick="document.getElementById('arquivo-foto').click()">📷 Importar foto da nota</button>
+            <button class="btn" onclick="abrirModalChave()" title="Usar a chave de 44 dígitos impressa na nota">🔑 Chave de acesso</button>
+            <input type="file" id="arquivo-foto" accept="image/*" style="display:none" onchange="importarArquivo(this.files[0]); this.value=''" />
+          </div>
+        </div>
+        <div id="aviso-revisao" class="aviso" style="display:none"></div>
+        <div class="dropzone" id="dropzone">
+          Arraste a foto da nota aqui, cole da área de transferência (⌘V) ou use o botão acima.
+          <span class="muted">O QR é lido localmente (sem IA) e os itens vêm da SEFAZ. Se não der, o app avisa e oferece colar o HTML da consulta ou entrada manual.</span>
+        </div>
+        <div class="panel">
+          <div id="tabela-compras"></div>
+        </div>
+      </section>
+
+      <!-- EDITOR DE COMPRA (revisão / manual) -->
+      <section class="page" id="page-editor">
+        <div class="page-head">
+          <h1 id="editor-titulo">Revisar compra</h1>
+          <div class="acoes">
+            <button class="btn" onclick="switchPage('compras')">← Voltar</button>
+            <button class="btn btn-danger" id="editor-excluir" onclick="excluirEditando()">Excluir</button>
+            <button class="btn btn-accent" id="editor-salvar" onclick="salvarEditando()">Confirmar compra</button>
+          </div>
+        </div>
+        <div id="editor-aviso-soma" class="aviso" style="display:none"></div>
+        <div id="editor-aviso-ia" class="aviso aviso-ia" style="display:none"></div>
+        <div id="editor-status-ia" class="muted" style="display:none;margin-bottom:12px"></div>
+        <div class="panel">
+          <div class="form-grid">
+            <label>Mercado
+              <div class="linha">
+                <select id="ed-mercado" class="input"></select>
+                <button class="btn btn-mini" onclick="novoMercadoRapido()" title="Novo mercado">+</button>
+              </div>
+            </label>
+            <label>Data e hora <input type="datetime-local" id="ed-data" class="input" /></label>
+            <label>Pagamento
+              <select id="ed-pagamento" class="input">
+                <option value="">—</option><option>dinheiro</option><option>crédito</option>
+                <option>débito</option><option>pix</option><option>vale</option><option>outro</option>
+              </select>
+            </label>
+            <label>Chave de acesso <input id="ed-chave" class="input" placeholder="44 dígitos (NFC-e)" /></label>
+          </div>
+          <div class="editor-nota" id="editor-nota" style="display:none">
+            <img id="editor-img" alt="Foto da nota fiscal" />
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head">
+            <h2>Itens</h2>
+            <div class="acoes">
+              <button class="btn btn-mini" id="ed-reprocessar" onclick="reprocessarNota()" title="Re-extrai do HTML salvo com o parser atual">♻️ Reprocessar HTML</button>
+              <button class="btn btn-mini" id="ed-sugerir" onclick="sugerirAgora()" title="Reavalia com o modelo atual das Configurações (troque o modelo e aperte de novo)">🤖 Sugerir com IA</button>
+              <button class="btn btn-mini" onclick="adicionarLinha()">+ Item</button>
+            </div>
+          </div>
+          <div class="tabela-wrap">
+            <table class="tabela" id="ed-itens">
+              <thead>
+                <tr><th>Nome na nota</th><th>Produto</th><th>Categoria</th><th>Qtd</th><th>Un</th><th>Preço unit. (R$)</th><th>Total (R$)</th><th></th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="totais">
+            <span>Soma dos itens: <strong id="ed-soma">R$ 0,00</strong></span>
+            <span id="ed-total-nota" class="muted"></span>
+          </div>
+        </div>
+        <div class="panel">
+          <label>Observações <input id="ed-obs" class="input" placeholder="opcional" /></label>
+        </div>
+      </section>
+
+      <!-- PRODUTOS -->
+      <section class="page" id="page-produtos">
+        <div class="page-head">
+          <h1>Produtos e categorias</h1>
+          <div class="acoes">
+            <input id="produtos-busca" class="input" placeholder="Buscar produto ou EAN…" oninput="carregarProdutos()" />
+            <button class="btn btn-accent" onclick="abrirModalProduto()">+ Produto</button>
+          </div>
+        </div>
+        <div class="panel">
+          <div class="panel-head"><h2>Categorias</h2><button class="btn btn-mini" onclick="abrirModalCategoria()">+ Categoria</button></div>
+          <div id="lista-categorias" class="chips"></div>
+        </div>
+        <div class="panel"><div id="tabela-produtos"></div></div>
+      </section>
+
+      <!-- MERCADOS -->
+      <section class="page" id="page-mercados">
+        <div class="page-head">
+          <h1>Mercados</h1>
+          <button class="btn btn-accent" onclick="abrirModalMercado()">+ Mercado</button>
+        </div>
+        <div class="panel"><div id="tabela-mercados"></div></div>
+        <div class="panel">
+          <h2>Onde você mais compra</h2>
+          <div id="tabela-ranking"></div>
+        </div>
+      </section>
+
+      <!-- CONFIGURAÇÕES -->
+      <section class="page" id="page-configuracoes">
+        <div class="page-head"><h1>Configurações</h1></div>
+        <div class="panel">
+          <h2>Classificação por IA (raciocínio)</h2>
+          <p class="muted">A leitura da nota é 100% local (QR) + SEFAZ — <strong>nenhuma IA lê suas fotos</strong>.
+            A chave abaixo é usada só para sugerir categoria e produto dos itens (chamada de texto, sem imagem).
+            Sem chave, o app funciona normalmente: QR/SEFAZ + revisão manual.</p>
+          <div class="form-grid">
+            <label>Provedor
+              <select id="cfg-provedor" class="input" onchange="alternarProvedor()">
+                <option value="gemini">Google Gemini</option>
+                <option value="openai">OpenAI-compatível (DeepSeek, Qwen, OpenAI…)</option>
+              </select>
+            </label>
+            <label>Modelo <input id="cfg-modelo" class="input" placeholder="gemini-flash-latest" /></label>
+            <label>Chave da API <input id="cfg-chave" type="password" class="input" placeholder="cole sua chave" /></label>
+            <label id="cfg-base-label">URL base <input id="cfg-base" class="input" placeholder="https://api.deepseek.com" /></label>
+          </div>
+          <div class="acoes">
+            <button class="btn" onclick="testarConexao()">Testar conexão</button>
+            <button class="btn btn-accent" onclick="salvarConfig()">Salvar</button>
+          </div>
+          <p class="muted" id="cfg-dica"></p>
+        </div>
+        <div class="panel">
+          <h2>Orçamento e limites de IA</h2>
+          <p class="muted">A IA só classifica/padroniza nomes (texto, sem foto): no máximo 1 chamada por
+            importação, 60 nomes e 8192 tokens de saída por chamada. Ao estourar o orçamento do mês, as
+            sugestões param até o mês seguinte; o resto do app continua. Os valores em US$ são estimativas
+            pelo preço por token; a conta Google cobra em R$ na taxa dela (+ impostos) — a cotação abaixo
+            só converte a exibição.</p>
+          <div class="form-grid">
+            <label>Orçamento mensal (US$) <input id="cfg-orcamento" type="number" step="0.5" min="0.5" class="input" /></label>
+            <label>Cotação do dólar (R$) <input id="cfg-cotacao" type="number" step="0.1" min="1" class="input" /></label>
+            <label class="linha-check"><input type="checkbox" id="cfg-ia-desligada" /> Desligar IA completamente</label>
+          </div>
+          <div id="cfg-uso-ia" class="muted"></div>
+          <div class="barra-trilho" style="max-width:420px;margin-top:8px"><div id="cfg-uso-barra" class="barra-preenchimento" style="background:var(--accent);width:0%"></div></div>
+          <div id="cfg-uso-erro" class="muted" style="margin-top:8px"></div>
+        </div>
+        <div class="panel">
+          <h2>Backup e exportação</h2>
+          <p class="muted">Gera uma cópia consistente do banco (.db) no local que você escolher —
+            abre em qualquer SQLite, mesmo com o app em uso. Não inclui as fotos das notas
+            (pasta <code>notas/</code>) nem a chave de API (que fica fora do banco).</p>
+          <div class="acoes">
+            <button class="btn btn-accent" onclick="exportarBanco()">Exportar cópia do banco (.db)</button>
+          </div>
+        </div>
+        <div class="panel">
+          <h2>Sobre</h2>
+          <p class="muted" id="cfg-sobre"></p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAIS -->
+  <div class="modal-overlay" id="modal-produto" style="display:none">
+    <div class="modal">
+      <h2 id="modal-produto-titulo">Novo produto</h2>
+      <div class="form-grid">
+        <label>Nome <input id="mp-nome" class="input" placeholder="Leite Integral 1L" /></label>
+        <label>Categoria <select id="mp-categoria" class="input"></select></label>
+        <label>Unidade padrão
+          <select id="mp-unidade" class="input"><option>un</option><option>kg</option><option>L</option></select>
+        </label>
+        <label>EAN <input id="mp-ean" class="input" placeholder="código de barras (opcional)" /></label>
+      </div>
+      <label>Aliases (um por linha — nomes como aparecem nas notas)
+        <textarea id="mp-aliases" class="input" rows="4" placeholder="LEIT INT PIRAC 1L&#10;LEITE PIRACANJUBA INTEGRAL 1000ML"></textarea>
+      </label>
+      <div class="acoes modal-acoes">
+        <button class="btn" onclick="fecharModal('modal-produto')">Cancelar</button>
+        <button class="btn btn-accent" onclick="salvarProduto()">Salvar</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal-mercado" style="display:none">
+    <div class="modal">
+      <h2 id="modal-mercado-titulo">Novo mercado</h2>
+      <div class="form-grid">
+        <label>Nome <input id="mm-nome" class="input" /></label>
+        <label>Apelido <input id="mm-apelido" class="input" placeholder="opcional" /></label>
+        <label>CNPJ <input id="mm-cnpj" class="input" placeholder="opcional" /></label>
+      </div>
+      <div class="acoes modal-acoes">
+        <button class="btn" onclick="fecharModal('modal-mercado')">Cancelar</button>
+        <button class="btn btn-accent" onclick="salvarMercado()">Salvar</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal-categoria" style="display:none">
+    <div class="modal">
+      <h2 id="modal-categoria-titulo">Nova categoria</h2>
+      <div class="form-grid">
+        <label>Nome <input id="mc-nome" class="input" /></label>
+        <label>Cor <input id="mc-cor" type="color" class="input input-cor" value="#3b82f6" /></label>
+      </div>
+      <div class="acoes modal-acoes">
+        <button class="btn" onclick="fecharModal('modal-categoria')">Cancelar</button>
+        <button class="btn btn-accent" onclick="salvarCategoria()">Salvar</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal-precos" style="display:none">
+    <div class="modal modal-largo">
+      <h2 id="modal-precos-titulo">Histórico de preços</h2>
+      <div id="modal-precos-corpo"></div>
+      <div class="acoes modal-acoes">
+        <button class="btn" onclick="fecharModal('modal-precos')">Fechar</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal-falha-qr" style="display:none">
+    <div class="modal">
+      <h2>Não deu para extrair os itens</h2>
+      <p id="falha-qr-msg"></p>
+      <div class="acoes modal-acoes" style="flex-wrap:wrap">
+        <button class="btn" onclick="fecharModal('modal-falha-qr')">Cancelar</button>
+        <button class="btn" id="falha-qr-navegador" onclick="abrirConsultaFalha()">Abrir no navegador</button>
+        <button class="btn" onclick="abrirColarHTML()">Colar HTML da consulta</button>
+        <button class="btn" onclick="fecharModal('modal-falha-qr'); abrirModalChave()">Usar chave impressa</button>
+        <button class="btn btn-accent" onclick="fecharModal('modal-falha-qr'); novaCompraManual()">Entrada manual</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal-html" style="display:none">
+    <div class="modal modal-largo">
+      <h2>Colar HTML da consulta SEFAZ</h2>
+      <p class="muted">Abra a consulta no navegador e passe o desafio se houver. Depois traga o
+        código-fonte da página por um destes caminhos: <strong>⌥⌘U</strong> (Chrome/Edge) → ⌘A → ⌘C;
+        ou menu <strong>Desenvolver → Mostrar Código-Fonte</strong> (Safari); ou <strong>⌘S</strong>
+        salvando como "Webpage, HTML Only"/"Page Source"; ou no console (⌥⌘I):
+        <code>copy(document.documentElement.outerHTML)</code>. Cole o conteúdo aqui.
+        O app extrai os itens localmente, sem IA.</p>
+      <textarea id="html-colado" class="input" rows="8" placeholder="&lt;html&gt;…"></textarea>
+      <div class="acoes modal-acoes">
+        <button class="btn" onclick="fecharModal('modal-html')">Cancelar</button>
+        <button class="btn btn-accent" onclick="importarHTMLColado()">Processar HTML</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal-chave" style="display:none">
+    <div class="modal">
+      <h2>Chave de acesso impressa na nota</h2>
+      <p class="muted">Toda NFC-e imprime a chave de 44 dígitos ("Consulte a Chave de Acesso em…").
+        Cole ou digite abaixo — o app consulta a SEFAZ por ela, sem precisar ler o QR.</p>
+      <input id="chave-impressa" class="input" placeholder="3126 1204 6413 7604 …" />
+      <div class="acoes modal-acoes">
+        <button class="btn" onclick="fecharModal('modal-chave')">Cancelar</button>
+        <button class="btn btn-accent" onclick="importarPorChave()">Consultar SEFAZ</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal-confirm" style="display:none">
+    <div class="modal">
+      <h2>Confirmar</h2>
+      <p id="confirm-msg"></p>
+      <div class="acoes modal-acoes">
+        <button class="btn" onclick="responderConfirm(false)">Cancelar</button>
+        <button class="btn btn-danger" onclick="responderConfirm(true)">Confirmar</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="overlay-carregando" id="overlay-carregando" style="display:none">
+    <div class="spinner"></div>
+    <div id="carregando-texto">Lendo a nota (QR local + SEFAZ)…</div>
+    <div class="muted">pode levar alguns segundos</div>
+  </div>
+
+  <div id="toasts"></div>
+
+  <script src="js/comum.js"></script>
+  <script src="js/principal.js"></script>
+  <script src="js/compras.js"></script>
+  <script src="js/catalogo.js"></script>
+  <script src="js/configuracoes.js"></script>
+  <script>
+    document.addEventListener('DOMContentLoaded', async () => {
+      try {
+        document.getElementById('sidebar-versao').textContent = 'v' + await chamar('Versao');
+        await recarregarBase();
+        const aviso = await chamar('AvisoInicial');
+        if (aviso) toast(aviso, 'erro', 15000);
+        await switchPage('principal');
+      } catch (e) {
+        toast('Erro ao iniciar: ' + e, 'erro');
+      }
+    });
+  </script>
+</body>
+</html>

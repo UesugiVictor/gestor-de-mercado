@@ -4,8 +4,10 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 type Config struct {
@@ -32,9 +34,23 @@ func Padrao() Config {
 	}
 }
 
+// ErrConfigCorrompido avisa que o config.json ilegível foi preservado em .bak e o app
+// abriu com os padrões: o usuário precisa reconfigurar a chave em Configurações.
+type ErrConfigCorrompido struct {
+	Backup string // caminho da cópia preservada; "" se não consegui preservar
+}
+
+func (e *ErrConfigCorrompido) Error() string {
+	if e.Backup == "" {
+		return "config.json estava corrompido e não consegui preservar uma cópia; abri com as configurações padrão. Reconfigure a chave de API em Configurações."
+	}
+	return fmt.Sprintf("config.json estava corrompido; cópia preservada em %s. Abri com as configurações padrão — reconfigure a chave de API em Configurações.", e.Backup)
+}
+
 func Carregar(pasta string) (Config, error) {
 	c := Padrao()
-	dados, err := os.ReadFile(filepath.Join(pasta, "config.json"))
+	caminho := filepath.Join(pasta, "config.json")
+	dados, err := os.ReadFile(caminho)
 	if os.IsNotExist(err) {
 		return c, nil
 	}
@@ -42,7 +58,12 @@ func Carregar(pasta string) (Config, error) {
 		return c, err
 	}
 	if err := json.Unmarshal(dados, &c); err != nil {
-		return c, err
+		// JSON truncado não pode trancar o app: guarda os bytes em .bak e segue com padrões.
+		backup := caminho + ".corrompido-" + time.Now().Format("2006-01-02-150405") + ".bak"
+		if err := os.Rename(caminho, backup); err != nil {
+			backup = ""
+		}
+		return Padrao(), &ErrConfigCorrompido{Backup: backup}
 	}
 	if c.Provedor == "" {
 		c.Provedor = "gemini"
@@ -65,9 +86,26 @@ func Salvar(pasta string, c Config) error {
 		return err
 	}
 	caminho := filepath.Join(pasta, "config.json")
-	if err := os.WriteFile(caminho, dados, 0600); err != nil {
+	// Temp no MESMO diretório + rename: troca atômica. Queda de energia no meio da
+	// escrita deixa o config.json anterior intacto, nunca um JSON truncado.
+	tmp, err := os.CreateTemp(pasta, "config-*.tmp")
+	if err != nil {
 		return err
 	}
-	// WriteFile não muda a permissão de arquivo já existente: garante 0600 sempre.
-	return os.Chmod(caminho, 0600)
+	defer os.Remove(tmp.Name()) // no-op depois que o rename leva o arquivo
+	if _, err := tmp.Write(dados); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), caminho)
 }

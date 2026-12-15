@@ -18,6 +18,7 @@ type GastoCategoria struct {
 type ResumoMes struct {
 	Mes                 string           `json:"mes"`
 	TotalCentavos       int64            `json:"total_centavos"`
+	DescontoCentavos    int64            `json:"desconto_centavos"`
 	NumCompras          int              `json:"num_compras"`
 	TicketMedioCentavos int64            `json:"ticket_medio_centavos"`
 	PorCategoria        []GastoCategoria `json:"por_categoria"`
@@ -61,9 +62,9 @@ func (s *Servico) Meses() ([]string, error) {
 
 func (s *Servico) ResumoDoMes(mes string) (ResumoMes, error) {
 	r := ResumoMes{Mes: mes, PorCategoria: []GastoCategoria{}, Ultimas: []compras.Resumo{}}
-	err := s.C.QueryRow(`SELECT COALESCE(SUM(total_cents),0), COUNT(*) FROM purchases
+	err := s.C.QueryRow(`SELECT COALESCE(SUM(total_cents),0), COUNT(*), COALESCE(SUM(discount_cents),0) FROM purchases
 		WHERE status='confirmed' AND strftime('%Y-%m', purchased_at)=?`, mes).
-		Scan(&r.TotalCentavos, &r.NumCompras)
+		Scan(&r.TotalCentavos, &r.NumCompras, &r.DescontoCentavos)
 	if err != nil {
 		return r, err
 	}

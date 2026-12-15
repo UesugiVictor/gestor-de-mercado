@@ -1,6 +1,6 @@
 # Gestor de Mercado — Plano do App
 
-> Data: 2026-12-14 · Status: **v0.4.0** — F0–F3 (QR local + SEFAZ-MG + chave impressa + colar HTML; parser validado com HTML real) + classificação por IA com **orçamento mensal, tetos por chamada e status visível** + hardening da chave + exportação do banco. **Gemini só para raciocínio; nenhuma IA lê fotos.** Próximas: F4–F6.
+> Data: 2026-12-14 · Atualizado: 2026-12-15 · Status: **v0.5.0 + hardening da auditoria (v0.5.1 em desenvolvimento, §8)** — F0–F3 (QR local + SEFAZ-MG + chave impressa + colar HTML; parser validado com HTML real) + F5 parcial (histórico de preços + estatísticas por mercado) + classificação por IA com **orçamento mensal honesto (thinking incluso), tetos por chamada e status visível** + hardening da chave + exportação do banco. **Gemini só para raciocínio; nenhuma IA lê fotos.** Próximas: F4, F6, ranking por produto.
 
 ## 1. Visão
 
@@ -9,12 +9,13 @@ classificação automática dos itens em categorias e análises de gasto e preç
 Independente do app financeiro pessoal por ora (exportação CSV/JSON deixa a porta aberta).
 
 **Fluxo principal:**
-foto da nota → extração dos itens (QR NFC-e/SEFAZ, com fallback de IA) → tela de revisão →
-confirmação → dashboards, histórico de preços e lista de compras.
+foto da nota → extração dos itens (QR NFC-e/SEFAZ; alternativas: chave impressa, colar HTML,
+manual) → tela de revisão → confirmação → dashboards, histórico de preços e lista de compras.
 
 Decisões tomadas:
 - **Integração:** app independente por ora.
-- **Extração:** QR Code da NFC-e (dados exatos da SEFAZ) + LLM com visão como fallback.
+- **Extração:** QR Code da NFC-e (dados exatos da SEFAZ); sem QR/dados: chave impressa, colar
+  HTML ou manual. **LLM com visão removido na v0.3.0** (decisão do usuário): IA só classifica texto.
 - **Captura:** desktop Wails + servidor HTTP local opcional (upload pelo celular no mesmo Wi-Fi).
 - **Análises:** gastos por categoria/mês, evolução de preços, lista de compras, ranking de mercados.
 - **UF das notas:** Minas Gerais (spike SEFAZ-MG na F0).
@@ -31,13 +32,14 @@ Decisões tomadas:
 | Banco | SQLite via `modernc.org/sqlite` | puro Go, sem cgo; WAL + foreign keys; arquivo único |
 | QR Code | `github.com/makiuchi-d/gozxing` | puro Go, decodifica QR da imagem |
 | HTML SEFAZ | `github.com/PuerkitoBio/goquery` | parsing da consulta NFC-e |
-| IA (fallback) | **Gemini Flash (padrão)** — créditos de API existentes; DeepSeek `deepseek-flash` como alternativa | adaptador Gemini nativo + OpenAI-compatível (DeepSeek/Qwen/OpenAI); comparativo em §4.1 |
+| IA (classificação) | **Gemini Flash (padrão)** — créditos de API existentes; DeepSeek `deepseek-flash` como alternativa | só texto, sem fotos; adaptador Gemini nativo + OpenAI-compatível (DeepSeek/Qwen/OpenAI); comparativo em §4.1 |
 | Frontend | HTML/CSS/JS puro, sem framework e sem build Node | mesmo padrão do Orby (`internal/tela/dist` via `go:embed`); gráficos em CSS/canvas; reaproveitar paleta e tokens visuais do Orby |
 | Servidor LAN | `net/http` + página mobile via `go:embed` | mesmo binário, sem dependência nova |
-| Chave de API | Keychain do macOS (`zalando/go-keyring`) ou arquivo de config local | nunca no banco/export/git |
+| Chave de API | `config.json` 0600 na pasta de dados (escrita atômica) | nunca no banco/export/git; Keychain ficou como ideia não implementada |
 
 Resultado: **um executável fechado** (frontend, página mobile e migrations embutidos via `go:embed`).
-Dados em `~/Library/Application Support/GestorDeMercado/` (`data.db` + `receipts/` com as fotos).
+Dados em `~/Library/Application Support/GestorDeMercado/` (`dados.db` + `notas/` com as fotos +
+`config.json` 0600 + `backups/`).
 
 O Orby já usa exatamente **Wails v2.17 + `modernc.org/sqlite`**, frontend vanilla embutido e modo
 servidor (`internal/servidor`, binário `orby-servidor`). Seguir a mesma estrutura e convenções:
@@ -49,16 +51,17 @@ pacotes em português, migrations embutidas, assets sem etapa de build, vendor d
 internal/
   banco/      conexão SQLite, migrations embutidas (PRAGMA user_version) — padrão Orby
   tela/       frontend vanilla: dist/index.html, style.css, js/ (go:embed all:dist) — padrão Orby
-  servidor/   servidor LAN + web/ de upload mobile (go:embed web) — padrão Orby
-  extracao/   qr.go · sefaz.go · llm.go · pipeline.go
+  janelas/    ponte Wails (window.go.janelas.App): importação, revisão, IA, config
+  extracao/   qr.go · sefaz.go · classificar.go · gemini.go · openai.go · extracao.go
   catalogo/   stores, categories, products, product_aliases
-  compras/    importação, revisão, confirmação, dedup
+  compras/    ciclo review → confirmed, totais/desconto, dedup por chave
   analises/   queries dos dashboards
-  lista/      lista de compras + sugestões por frequência
+  config/     config.json 0600 atômico + fallback de corrupção
+  (servidor/ e lista/ chegam na F4/F6 — ainda não existem)
 ```
 
-Telas (SPA vanilla com sidebar, como o Orby): Dashboard · Compras · Revisão · Produtos ·
-Mercados · Lista de compras · Configurações.
+Telas (SPA vanilla com sidebar, como o Orby): Principal · Compras · Editor de revisão ·
+Produtos · Mercados · Configurações. (Lista de compras chega na F6.)
 
 ## 4. Pipeline de extração
 
@@ -68,7 +71,7 @@ foto (drag-and-drop / colar / upload do celular)
   ▼
 [1] QR lido LOCALMENTE (gozxing, puro Go, sem IA, custo zero) → URL NFC-e + chave 44 díg.
   │        ├─ chave já existe no banco? → avisa duplicata
-  │        └─ consulta SEFAZ pela URL do QR (HTTP puro, sem credenciais) → itens exatos (EAN)
+  │        └─ consulta SEFAZ pela URL do QR (HTTP puro, sem credenciais) → itens exatos
   │              │ falha (sem QR, captcha/Cloudflare, layout, timeout)
   │              ▼
   │        [2] AVISO + alternativas: abrir consulta no navegador (humano passa o desafio)
@@ -95,19 +98,23 @@ Notas de implementação:
   o fallback "abrir no navegador + colar HTML" existe e é gratuito. **Confirmado com chave real
   (2026-12-14):** mesmo com chave válida e UA de navegador, a resposta é o desafio Turnstile
   (`cf-turnstile` + `challenges.cloudflare.com`), sem dados — HTTP puro não passa. Parser cobre
-  layout de spans (#tabResult) e tabelas com cabeçalho; **validação com HTML pós-desafio pendente**.
-  HTML bruto salvo ao lado da foto para reprocessar/afinar o parser.
+  layout de spans (#tabResult), tabelas com cabeçalho e o **layout real MG validado com HTML
+  pós-desafio (v0.3.2: 37 itens, total 541,47)**. HTML bruto salvo na coluna `raw_extraction`
+  para reprocessar com o parser atual (botão ♻️).
 - **IA (v0.3.0, decisão do usuário):** nenhuma IA lê fotos. O provedor configurado (Gemini por
   padrão, com os créditos dele) é usado **só na classificação** — chamada de texto com os nomes
   desconhecidos + categorias + produtos conhecidos. Extração por visão foi removida do código.
-- **Dedup:** `access_key UNIQUE`; sem chave, heurística (mesma loja + data + total) gera alerta.
+- **Dedup:** `access_key UNIQUE` (avisa nota já importada). Heurística sem chave
+  (mesma loja + data + total) **não implementada**.
 - **Valores:** sempre em centavos (INTEGER). Nada de float para dinheiro.
 - **Revisão nunca é pulada:** extração entra como `status='review'`; só vira `confirmed` com clique.
 
 ### 4.1 Provedores de IA (preços verificados em 2026-12-14)
 
-**Como funciona:** o app faz uma chamada HTTP à API do provedor com a foto (base64) + prompt com
-schema JSON, e recebe os itens estruturados. É pay-per-use por token — independente de assinaturas.
+**Como funciona (desde v0.3.0):** o app faz uma chamada HTTP **só de texto** (nomes crus +
+categorias + produtos conhecidos) com schema JSON, e recebe sugestões de categoria/produto.
+É pay-per-use por token — independente de assinaturas. A tabela abaixo compara capacidade de
+**visão** dos provedores como referência histórica/futura: nenhuma IA lê fotos no app hoje.
 
 **Assinaturas ≠ API:** ChatGPT Plus/Pro, Claude Pro/Max e Google AI Pro/Ultra dão acesso aos apps
 de chat (e ferramentas como Claude Code/Gemini CLI), **não incluem a API** — a API é cobrada à
@@ -125,10 +132,10 @@ DeepSeek/Qwen) têm API, e o app aceita qualquer uma delas via configuração.
 
 *Estimativa: 1 foto (~1000–1600 tokens de imagem) + prompt (~300) + JSON de saída (~1000–1500 tokens).
 
-**Decisão de arquitetura:** interface `Extrator` com adaptadores:
-1. **OpenAI-compatível** (`base_url` + `model` + chave configuráveis) → cobre DeepSeek, Qwen, OpenAI e qualquer outro compatível;
-2. **Gemini nativo** (`generateContent` + `responseSchema`);
-3. **Anthropic nativo** (opcional, depois).
+**Decisão de arquitetura:** interface `Classificador` com adaptadores:
+1. **Gemini nativo** (`generateContent` + `responseSchema`; thinking tokens entram no uso);
+2. **OpenAI-compatível** (`base_url` + `model` + chave configuráveis) → cobre DeepSeek, Qwen, OpenAI e qualquer outro compatível;
+3. **Anthropic nativo** (opcional, não implementado).
 
 **Padrão definido (2026-12-14):** **Gemini Flash no tier pago**, usando os créditos de API que o
 usuário já tem na conta — sem custo adicional, sem treinamento com os dados e sem os limites do
@@ -144,13 +151,19 @@ support.claude.com/en/articles/9876003
 
 Cascata para classificar cada item:
 1. **Alias exato** do nome cru da nota (normalizado: maiúsculas, espaços colapsados) → produto.
-2. **EAN** (quando veio da SEFAZ) → produto.
+2. **EAN** (8–14 díg. extraídos do "Código:" da SEFAZ; código interno de 7 díg. não conta)
+   → produto; **CNPJ** da nota deduplica/completa o mercado (`MercadoPorNota`).
 3. **LLM em lote** (1 chamada barata por nota, só texto) para nomes desconhecidos → categoria
-   sugerida **e casamento semântico com produto existente** (ex.: "LEITE PIRACANJUBA INT 1L" →
-   "Leite Integral 1L"). **Implementado na v0.2.0**: sugestões vão marcadas com selo "IA" na
-   revisão; ids são validados contra o catálogo; ao confirmar, o selo some e o alias é aprendido.
-   Se a chamada falhar, a importação segue sem sugestões.
+   sugerida, **casamento semântico com produto existente** (ex.: "LEITE PIRACANJUBA INT 1L" →
+   "Leite Integral 1L") **e proposta de produto novo** (nome canônico + categoria).
+   **Implementado (v0.2.0/v0.5.0)**: sugestões vão marcadas com selo "IA" na revisão; ids são
+   validados contra o catálogo; o produto proposto aparece como "✨ criar: …" e **só nasce ao
+   confirmar a compra** (aprovação humana protege o catálogo de alucinação/duplicatas);
+   nome exato já existente vira vínculo, não duplicata; ao confirmar, o selo some e o alias
+   é aprendido. Se a chamada falhar, a importação segue sem sugestões (status visível).
 4. **Manual** na revisão → cria alias + define categoria do produto → **aprende para sempre**.
+   **Correção vence (auditoria 2026-12-15):** alias é upsert — reapontar um nome cru para outro
+   produto vale para todas as próximas notas (antes o primeiro vínculo era eterno).
 
 **Orçamento de IA (v0.4.0):** único ponto de chamada = classificação (texto). Tetos: 1 chamada por
 importação, 60 nomes, 300 produtos, 8192 tokens de saída (~3× o pior caso); truncamento
@@ -160,7 +173,9 @@ sugestões pausadas até o mês seguinte. Exibição em US$ **e** R$ (cotação 
 a conta Google cobra em BRL na taxa dela + impostos). Kill switch "Desligar IA completamente".
 Status da última tentativa (`ia_status`) aparece na revisão e em Configurações — nada falha em
 silêncio. Botão "🤖 Sugerir com IA" re-roda a classificação em compra já salva (sugestões não
-persistidas até o usuário confirmar).
+persistidas até o usuário confirmar). **Uso honesto (2026-12-15):** thinking tokens do Gemini
+somam à saída orçada; chamadas sem usage reportado são estimadas (~4 bytes/token) e toda
+chamada conta no `ia_uso`.
 
 Categorias seed (editáveis, com cor/ícone):
 Hortifruti · Carnes e Peixes · Laticínios e Frios · Mercearia e Grãos · Padaria · Bebidas ·
@@ -239,6 +254,13 @@ CREATE TABLE items (
 CREATE INDEX idx_items_purchase ON items(purchase_id);
 CREATE INDEX idx_items_product  ON items(product_id);
 
+-- Migrations posteriores (003–006, embutidas em internal/banco/migracoes):
+-- 003: items.sugestao_ia INTEGER NOT NULL DEFAULT 0      (selo IA até confirmar)
+-- 004: ia_uso(mes PK, chamadas, tokens_entrada, tokens_saida, custo_micro_usd)
+--      ia_status(id=1, status, erro, quando)             (nada falha em silêncio)
+-- 005: items.novo_produto_nome TEXT NOT NULL DEFAULT ''  (proposta da IA; nasce ao confirmar)
+-- 006: UNIQUE INDEX uq_products_canonical_name (funde duplicatas exatas pré-existentes)
+
 CREATE TABLE shopping_list_items (
   id         INTEGER PRIMARY KEY,
   product_id INTEGER REFERENCES products(id),
@@ -251,7 +273,7 @@ CREATE TABLE shopping_list_items (
 
 CREATE TABLE settings (
   key   TEXT PRIMARY KEY,
-  value TEXT NOT NULL                    -- sem segredos aqui (chave de API vai p/ Keychain)
+  value TEXT NOT NULL                    -- sem segredos aqui (chave de API vai p/ config.json 0600)
 );
 ```
 
@@ -327,27 +349,37 @@ HAVING COUNT(*) >= 3;
 | **F0** | Scaffold Wails v2 espelhando a estrutura do Orby + schema/migrations + seed de categorias + **spike SEFAZ-MG com nota real** + teste de visão (DeepSeek/Gemini) com foto de cupom térmico | valida os riscos nº 1 e nº 2 cedo |
 | **F1** | Entrada manual de compra + catálogo (produtos/aliases/categorias/mercados) + dashboard mensal por categoria | app já útil sem IA |
 | **F2** | Extração por LLM (foto → JSON → revisão → confirmar) + import drag-and-drop/colar | o fluxo "foto da nota" funcionando |
-| **F3** | QR (gozxing) + consulta SEFAZ + parsers por UF + dedup por chave — **QR/SEFAZ-MG/colar HTML implementados na v0.3.0; parser aguarda nota real** | extração grátis e exata quando possível |
+| **F3** | QR (gozxing) + consulta SEFAZ + parsers por UF + dedup por chave — **implementado v0.3.x; layout MG real validado com HTML pós-desafio (37 itens)** | extração grátis e exata quando possível |
 | **F4** | Servidor LAN + página mobile + pareamento por QR/token | captura sem cabo/WhatsApp |
-| **F5** | Evolução de preços por produto + ranking de mercados | decisões de compra |
+| **F5** | Evolução de preços por produto + ranking de mercados — **histórico de preços e estatísticas por mercado prontos; ranking por produto pendente** | decisões de compra |
 | **F6** | Lista de compras + sugestões por frequência | fecha o ciclo |
 
 Ordem F2 antes de F3 é proposital: o LLM funciona com qualquer nota imediatamente;
 parsers SEFAZ são a parte mais trabalhosa e dependente do estado. A arquitetura final
-continua sendo QR-primeiro com fallback de IA.
+continua sendo QR-primeiro; a IA entrou só como classificação de texto (v0.3.0, sem visão).
 
 Exportação CSV/JSON (compras + itens) entra na F1 — barato e mantém a ponte futura
 com o app financeiro. **Exportação de cópia do banco (.db via VACUUM INTO, diálogo de salvar)
 implementada na v0.2.1** em Configurações; a cópia não inclui fotos nem a chave de API.
 
+**Hardening da auditoria (2026-12-15, v0.5.1 em desenvolvimento):** alias reaponta com a
+correção; total derivado dos itens preparados + negativos rejeitados; config atômico com
+fallback de corrupção e aviso; total pago preservado + `discount_cents` registrado (itens
+intactos) + desconto do mês no dashboard; heurística do milhar; cache de busca separado do
+editor; guard de duplo clique; `canonical_name` único (006); orçamento de IA com thinking e
+sem chamadas invisíveis; recover no leitor de QR, fim dos órfãos em `notas/`, data de
+emissão ancorada + aviso, EAN/CNPJ no parser, mês sem truncamento, confirmação antes de
+descartar edições, FK de categoria em itens, quantidade zero respeitada, backup periódico
+semanal (4 cópias) + quick_check na abertura, cosméticos; 56 testes.
+
 ## 9. Riscos
 
 | Risco | Mitigação |
 |---|---|
-| SEFAZ com captcha/anti-bot em alguns estados | spike na F0 com nota real; fallback LLM sempre disponível; guardar bruto p/ reprocessar |
+| SEFAZ com captcha/anti-bot em alguns estados | spike na F0 com nota real; alternativas chave impressa/colar HTML/manual; guardar bruto p/ reprocessar |
 | Foto ruim (papel térmico, QR pequeno, amassado) | revisão obrigatória; modo "foto do QR"; LLM lê até cupom amassado razoavelmente |
 | Nomes abreviados diferentes entre mercados | dicionário de aliases que aprende com cada correção; EAN quando disponível |
-| Privacidade/custo do LLM | foto só sai da máquina no fallback, com aviso e opção de desligar; modelo flash é barato |
+| Privacidade/custo do LLM | **foto nunca sai da máquina** (QR local); IA só recebe nomes em texto, com kill switch e orçamento mensal; modelo flash é barato |
 | Free tier do Gemini treina com os dados e tem limite diário por projeto | resolvido: tier pago com os créditos do usuário; DeepSeek flash como alternativa |
 | Visão do DeepSeek é recente (ago/2026); qualidade em cupom térmico não comprovada | spike na F0 com foto real; Gemini como plano B; avaliar API de OCR dedicada do DeepSeek |
 | Normalização de unidades (kg vs g, pack vs un) | unidades base kg/L/un na view de preços; revisão mostra unidade editável |
@@ -364,3 +396,13 @@ implementada na v0.2.1** em Configurações; a cópia não inclui fotos nem a ch
    sem framework, sem Node, gráficos CSS, temas via `data-tema`, sidebar escura. Reaproveitar
    tokens visuais (paleta `--bg-app: #262c38`, `--accent: #3b82f6` etc.).
 4. **Nome:** Gestor de Mercado (binário `gestor-de-mercado`).
+5. **Semântica do dinheiro (2026-12-15):** compra importada preserva o total pago da nota;
+   `discount_cents` = soma dos itens − pago (itens intactos); manual segue a soma dos itens;
+   aviso persistente só quando os itens somam menos que o pago.
+6. **Alias e catálogo (2026-12-15):** a correção humana mais recente vence (upsert); nome
+   canônico exato já existente vira vínculo, nunca duplicata (índice único, migration 006).
+7. **Orçamento de IA (2026-12-15):** thinking tokens contam como saída; chamada sem usage
+   reportado é estimada e conta; `thinkingConfig` mantido no padrão do modelo (campos variam
+   por geração; risco de 400 não compensa centavos).
+8. **Config (2026-12-15):** escrita atômica (temp+rename+sync); corrupção preserva `.bak` e
+   abre com padrões + aviso visível, em vez de trancar o app.

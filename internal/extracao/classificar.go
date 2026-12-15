@@ -151,12 +151,15 @@ func (g *Gemini) Classificar(ctx context.Context, pedido PedidoClassificacao) ([
 		UsageMetadata struct {
 			PromptTokenCount     int64 `json:"promptTokenCount"`
 			CandidatesTokenCount int64 `json:"candidatesTokenCount"`
+			ThoughtsTokenCount   int64 `json:"thoughtsTokenCount"`
 		} `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(bruto, &estrutura); err != nil {
 		return nil, Uso{}, fmt.Errorf("resposta inesperada do Gemini: %w", err)
 	}
-	uso := Uso{TokensEntrada: estrutura.UsageMetadata.PromptTokenCount, TokensSaida: estrutura.UsageMetadata.CandidatesTokenCount}
+	// Thinking é cobrado como saída: entra no orçamento junto com o JSON visível.
+	uso := Uso{TokensEntrada: estrutura.UsageMetadata.PromptTokenCount,
+		TokensSaida: estrutura.UsageMetadata.CandidatesTokenCount + estrutura.UsageMetadata.ThoughtsTokenCount}
 	if len(estrutura.Candidates) > 0 && estrutura.Candidates[0].FinishReason == "MAX_TOKENS" {
 		return nil, uso, fmt.Errorf("resposta truncada pelo teto de tokens (MAX_TOKENS)")
 	}
@@ -166,6 +169,9 @@ func (g *Gemini) Classificar(ctx context.Context, pedido PedidoClassificacao) ([
 	var texto string
 	for _, p := range estrutura.Candidates[0].Content.Parts {
 		texto += p.Text
+	}
+	if uso.TokensEntrada == 0 && uso.TokensSaida == 0 {
+		uso = estimarUso(len(dados), len(texto))
 	}
 	sug, err := decodificarSugestoes(texto)
 	return sug, uso, err
@@ -236,8 +242,17 @@ func (o *OpenAI) Classificar(ctx context.Context, pedido PedidoClassificacao) ([
 	if len(estrutura.Choices) == 0 {
 		return nil, uso, fmt.Errorf("a API não devolveu sugestões")
 	}
+	if uso.TokensEntrada == 0 && uso.TokensSaida == 0 {
+		uso = estimarUso(len(dados), len(estrutura.Choices[0].Message.Content))
+	}
 	sug, err := decodificarSugestoes(estrutura.Choices[0].Message.Content)
 	return sug, uso, err
+}
+
+// estimarUso é o fallback quando o endpoint não reporta usage (~4 bytes por token):
+// sem ele a chamada ficaria invisível no orçamento mensal.
+func estimarUso(entradaBytes, saidaBytes int) Uso {
+	return Uso{TokensEntrada: int64(entradaBytes / 4), TokensSaida: int64(saidaBytes / 4)}
 }
 
 // SanitizarNomes normaliza para casar a resposta da IA com os itens (mesma regra dos aliases).

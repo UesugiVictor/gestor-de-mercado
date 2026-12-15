@@ -151,3 +151,35 @@ func TestNumeroBR(t *testing.T) {
 		}
 	}
 }
+
+func TestParsearHTMLDataEmissaoEANeCNPJ(t *testing.T) {
+	html := `<html><body>
+<div>Validade: 01/01/2020</div>
+<div>Emissão: 10/12/2026 18:37</div>
+<table><thead><tr><th><h4><b>SUPERMERCADOS BH</b></h4></th></tr></thead>
+<tbody><tr><td>CNPJ: 04.641.376/0476-04</td></tr></tbody></table>
+<table><tbody>
+<tr><td>LEITE X (Código: 7891234567890)</td><td>Qtde total de ítens: 1.000</td><td>UN: UN</td><td>Valor total R$: R$ 5,00</td></tr>
+<tr><td>PAP HIG (Código: 3474808)</td><td>Qtde total de ítens: 2.000</td><td>UN: PT</td><td>Valor total R$: R$ 19,90</td></tr>
+</tbody></table>
+</body></html>`
+	r, err := ParsearHTML(html, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Data != "2026-12-10T18:37" {
+		t.Fatalf("data = %q, esperava a de emissão (não a validade solta)", r.Data)
+	}
+	if r.CNPJ != "04641376047604" {
+		t.Fatalf("CNPJ = %q", r.CNPJ)
+	}
+	if len(r.Itens) != 2 {
+		t.Fatalf("itens = %d", len(r.Itens))
+	}
+	if r.Itens[0].EAN != "7891234567890" {
+		t.Fatalf("EAN de 13 díg. não extraído: %q", r.Itens[0].EAN)
+	}
+	if r.Itens[1].EAN != "" {
+		t.Fatalf("código interno de 7 díg. não pode virar EAN: %q", r.Itens[1].EAN)
+	}
+}

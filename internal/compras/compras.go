@@ -71,6 +71,17 @@ func (s *Servico) validar(c *Compra) error {
 			return fmt.Errorf("data inválida: %q", c.Data)
 		}
 	}
+	if c.TotalCentavos < 0 {
+		return fmt.Errorf("o total da compra não pode ser negativo")
+	}
+	if c.DescontoCentavos < 0 {
+		return fmt.Errorf("o desconto não pode ser negativo")
+	}
+	for _, i := range c.Itens {
+		if i.Quantidade < 0 || i.PrecoUnitarioCentavos < 0 || i.TotalCentavos < 0 {
+			return fmt.Errorf("item %q: quantidade, preço e total não podem ser negativos", i.NomeBruto)
+		}
+	}
 	if c.Origem == "" {
 		c.Origem = "manual"
 	}
@@ -93,9 +104,8 @@ func prepararItem(i Item) Item {
 	if i.Unidade == "" {
 		i.Unidade = "un"
 	}
-	if i.Quantidade <= 0 {
-		i.Quantidade = 1
-	}
+	// Quantidade 0 é respeitada (linha sem valor): coagir para 1 cobraria preço cheio
+	// por um campo apagado. A extração já traz default 1 via sanitizar.
 	if i.TotalCentavos == 0 && i.PrecoUnitarioCentavos > 0 {
 		i.TotalCentavos = int64(math.Round(float64(i.PrecoUnitarioCentavos) * i.Quantidade))
 	}
@@ -110,8 +120,23 @@ func (s *Servico) Criar(c Compra) (int64, error) {
 	if err := s.validar(&c); err != nil {
 		return 0, err
 	}
-	if c.TotalCentavos == 0 {
-		c.TotalCentavos = totalDosItens(c.Itens)
+	// Prepara antes de somar: o total do item pode nascer do preço unitário.
+	for i := range c.Itens {
+		c.Itens[i] = prepararItem(c.Itens[i])
+		if c.Itens[i].NomeBruto == "" {
+			return 0, fmt.Errorf("todo item precisa de um nome")
+		}
+	}
+	soma := totalDosItens(c.Itens)
+	// Manual não tem total de nota independente: o total segue os itens. Importada
+	// preserva o valor pago; a diferença positiva vira desconto (itens intactos).
+	if c.Origem == "manual" || c.TotalCentavos == 0 {
+		c.TotalCentavos = soma
+	}
+	if c.Origem != "manual" && soma > c.TotalCentavos {
+		c.DescontoCentavos = soma - c.TotalCentavos
+	} else {
+		c.DescontoCentavos = 0
 	}
 	// Resolve produtos ANTES da tx: com MaxOpenConns(1), consultar o catálogo dentro da tx trava.
 	for i := range c.Itens {
@@ -150,10 +175,6 @@ func (s *Servico) Criar(c Compra) (int64, error) {
 	}
 	// Os itens entram na mesma tx; os produtos já foram resolvidos acima.
 	for _, i := range c.Itens {
-		i = prepararItem(i)
-		if i.NomeBruto == "" {
-			return 0, fmt.Errorf("todo item precisa de um nome")
-		}
 		var cat, prod any
 		if i.CategoriaID > 0 {
 			cat = i.CategoriaID
@@ -222,7 +243,10 @@ func (s *Servico) Listar(mes string) ([]Resumo, error) {
 		q += " WHERE strftime('%Y-%m', p.purchased_at) = ?"
 		args = append(args, mes)
 	}
-	q += " ORDER BY p.purchased_at DESC, p.id DESC LIMIT 200"
+	q += " ORDER BY p.purchased_at DESC, p.id DESC"
+	if mes == "" {
+		q += " LIMIT 200" // "Todas" é capped por desempenho; mês filtrado vem completo
+	}
 	rows, err := s.C.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -245,8 +269,23 @@ func (s *Servico) Confirmar(c Compra) error {
 	if err := s.validar(&c); err != nil {
 		return err
 	}
-	if c.TotalCentavos == 0 {
-		c.TotalCentavos = totalDosItens(c.Itens)
+	// Prepara antes de somar: o total do item pode nascer do preço unitário.
+	for i := range c.Itens {
+		c.Itens[i] = prepararItem(c.Itens[i])
+		if c.Itens[i].NomeBruto == "" {
+			return fmt.Errorf("todo item precisa de um nome")
+		}
+	}
+	soma := totalDosItens(c.Itens)
+	// Manual não tem total de nota independente: o total segue os itens. Importada
+	// preserva o valor pago; a diferença positiva vira desconto (itens intactos).
+	if c.Origem == "manual" || c.TotalCentavos == 0 {
+		c.TotalCentavos = soma
+	}
+	if c.Origem != "manual" && soma > c.TotalCentavos {
+		c.DescontoCentavos = soma - c.TotalCentavos
+	} else {
+		c.DescontoCentavos = 0
 	}
 	// Produtos sugeridos pela IA nascem AQUI, na confirmação (aprovação humana), antes da tx:
 	// o catálogo usa a mesma conexão única e travaria dentro dela. Quase-duplicatas de nome
@@ -262,20 +301,11 @@ func (s *Servico) Confirmar(c Compra) error {
 			it.ProdutoID = id
 			continue
 		}
-		var existente int64
-		err := s.C.QueryRow("SELECT id FROM products WHERE canonical_name=?", nome).Scan(&existente)
-		if err == nil && existente > 0 {
-			it.ProdutoID, criados[nome] = existente, existente
-			continue
-		}
-		if err != sql.ErrNoRows {
-			return err
-		}
 		un := "un"
 		if it.Unidade == "kg" || it.Unidade == "L" {
 			un = it.Unidade
 		}
-		id, err := s.Cat.SalvarProduto(catalogo.Produto{Nome: nome, CategoriaID: it.CategoriaID, Unidade: un})
+		id, err := s.Cat.ProdutoPorNomeOuCriar(nome, it.CategoriaID, un)
 		if err != nil {
 			return err
 		}
@@ -303,10 +333,6 @@ func (s *Servico) Confirmar(c Compra) error {
 		return err
 	}
 	for _, i := range c.Itens {
-		i = prepararItem(i)
-		if i.NomeBruto == "" {
-			return fmt.Errorf("todo item precisa de um nome")
-		}
 		var cat, prod any
 		if i.CategoriaID > 0 {
 			cat = i.CategoriaID
@@ -347,6 +373,7 @@ func (s *Servico) Excluir(id int64) error {
 	}
 	if caminho != "" {
 		_ = os.Remove(caminho)
+		_ = os.Remove(caminho + ".html") // sidecar legado de importações falhas antigas
 	}
 	return nil
 }

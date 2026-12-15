@@ -120,3 +120,15 @@ func TestStatusIAVisivel(t *testing.T) {
 		t.Fatal("status vazio com orçamento estourado")
 	}
 }
+
+func TestRegistrarUsoZeroAindaContaChamada(t *testing.T) {
+	app := novoAppTeste(t)
+	app.registrarUsoIA(extracao.Uso{})
+	u, err := app.ObterUsoIA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Chamadas != 1 {
+		t.Fatalf("chamada com usage zero não contou no orçamento: %+v", u)
+	}
+}

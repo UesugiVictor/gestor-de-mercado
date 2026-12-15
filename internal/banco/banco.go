@@ -50,6 +50,17 @@ func Abrir(caminho string) (*DB, error) {
 		c.Close()
 		return nil, err
 	}
+	var integridade string
+	if err := c.QueryRow("PRAGMA quick_check").Scan(&integridade); err != nil {
+		c.Close()
+		return nil, err
+	}
+	if integridade != "ok" {
+		c.Close()
+		return nil, fmt.Errorf("banco corrompido (quick_check: %s); restaure uma cópia de backups/", integridade)
+	}
+	// Best-effort: falha de backup não pode trancar o app.
+	_ = d.backupPeriodico()
 	// O banco guarda dados de compras: só o dono do computador lê.
 	if err := os.Chmod(caminho, 0600); err != nil {
 		c.Close()
@@ -143,6 +154,36 @@ func (d *DB) backupAntesDeMigrar() error {
 	// VACUUM INTO gera uma cópia consistente mesmo com WAL ativo.
 	if _, err := d.C.Exec("VACUUM INTO ?", destino); err != nil {
 		return err
+	}
+	return nil
+}
+
+// backupPeriodico guarda uma cópia semanal (VACUUM INTO) e mantém as 4 mais recentes:
+// migrations não são o único risco aos dados do usuário.
+func (d *DB) backupPeriodico() error {
+	pasta := filepath.Join(filepath.Dir(d.Path), "backups")
+	if err := os.MkdirAll(pasta, 0700); err != nil {
+		return err
+	}
+	antigos, err := filepath.Glob(filepath.Join(pasta, "periodico-*.db"))
+	if err != nil {
+		return err
+	}
+	sort.Strings(antigos)
+	if len(antigos) > 0 {
+		if info, err := os.Stat(antigos[len(antigos)-1]); err == nil && time.Since(info.ModTime()) < 7*24*time.Hour {
+			return nil
+		}
+	}
+	destino := filepath.Join(pasta, fmt.Sprintf("periodico-%s.db", time.Now().Format("2006-01-02-150405")))
+	if _, err := d.C.Exec("VACUUM INTO ?", destino); err != nil {
+		return err
+	}
+	antigos = append(antigos, destino)
+	if len(antigos) > 4 {
+		for _, velho := range antigos[:len(antigos)-4] {
+			_ = os.Remove(velho)
+		}
 	}
 	return nil
 }

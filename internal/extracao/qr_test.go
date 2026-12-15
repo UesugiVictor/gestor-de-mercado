@@ -86,3 +86,14 @@ func TestParsearPayload(t *testing.T) {
 		}
 	}
 }
+
+func TestComRecoverConvertePanicEmErro(t *testing.T) {
+	_, err := comRecover(func() (string, error) { panic("foto corrompida") })
+	if err == nil {
+		t.Fatal("panic do decodificador deveria virar erro, não derrubar o app")
+	}
+	texto, err := comRecover(func() (string, error) { return "ok", nil })
+	if err != nil || texto != "ok" {
+		t.Fatalf("caminho normal alterado: %q %v", texto, err)
+	}
+}

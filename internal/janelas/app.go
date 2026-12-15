@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -24,14 +25,15 @@ import (
 )
 
 type App struct {
-	pasta    string
-	versao   string
-	db       *banco.DB
-	cat      *catalogo.Servico
-	comp     *compras.Servico
-	ana      *analises.Servico
-	cfg      config.Config
-	ctx      context.Context
+	pasta        string
+	versao       string
+	db           *banco.DB
+	cat          *catalogo.Servico
+	comp         *compras.Servico
+	ana          *analises.Servico
+	cfg          config.Config
+	ctx          context.Context
+	avisoInicial string
 }
 
 func NovoApp(pasta, caminhoDB, versao string) (*App, error) {
@@ -40,19 +42,25 @@ func NovoApp(pasta, caminhoDB, versao string) (*App, error) {
 		return nil, fmt.Errorf("não consegui abrir o banco: %w", err)
 	}
 	cfg, err := config.Carregar(pasta)
+	var aviso string
 	if err != nil {
-		db.Fechar()
-		return nil, fmt.Errorf("não consegui ler a configuração: %w", err)
+		var cor *config.ErrConfigCorrompido
+		if !errors.As(err, &cor) {
+			db.Fechar()
+			return nil, fmt.Errorf("não consegui ler a configuração: %w", err)
+		}
+		aviso = cor.Error()
 	}
 	cat := &catalogo.Servico{C: db.C}
 	return &App{
-		pasta:  pasta,
-		versao: versao,
-		db:     db,
-		cat:    cat,
-		comp:   &compras.Servico{C: db.C, Cat: cat},
-		ana:    &analises.Servico{C: db.C},
-		cfg:    cfg,
+		pasta:        pasta,
+		versao:       versao,
+		db:           db,
+		cat:          cat,
+		comp:         &compras.Servico{C: db.C, Cat: cat},
+		ana:          &analises.Servico{C: db.C},
+		cfg:          cfg,
+		avisoInicial: aviso,
 	}, nil
 }
 
@@ -60,6 +68,9 @@ func (a *App) startup(ctx context.Context) { a.ctx = ctx }
 func (a *App) shutdown(context.Context)      { _ = a.db.Fechar() }
 
 func (a *App) Versao() string { return a.versao }
+
+// AvisoInicial devolve o aviso de abertura (ex.: config corrompido resetado), ou "".
+func (a *App) AvisoInicial() string { return a.avisoInicial }
 
 // ---- Configuração ----
 
@@ -266,8 +277,9 @@ func (a *App) consultarSEFAZ(url, chave, caminho string) (Importacao, error) {
 		errSefaz = fmt.Errorf("sem URL de consulta")
 	}
 	if errSefaz != nil {
-		if bruto != "" && caminho != "" {
-			_ = os.WriteFile(caminho+".html", []byte(bruto), 0600)
+		// Sem compra gravada, a foto viraria órfã em notas/: remove em vez de acumular.
+		if caminho != "" {
+			_ = os.Remove(caminho)
 		}
 		return Importacao{
 			PrecisaManual: true,
@@ -286,7 +298,16 @@ func (a *App) consultarSEFAZ(url, chave, caminho string) (Importacao, error) {
 	if err != nil {
 		return Importacao{}, err
 	}
-	return Importacao{Compra: &compra, AvisoIA: statusIA}, nil
+	return Importacao{Compra: &compra, AvisoIA: statusIA, Aviso: avisoDataNota(c)}, nil
+}
+
+// avisoDataNota avisa quando a consulta não trouxe data de emissão: o fallback é hoje,
+// e isso jogaria a compra no mês errado sem o usuário perceber.
+func avisoDataNota(c compras.Compra) string {
+	if c.Data == "" {
+		return "A consulta não trouxe data de emissão; a compra entrou com a data de hoje — confira antes de confirmar."
+	}
+	return ""
 }
 
 // ImportarHTML processa o HTML da consulta SEFAZ colado pelo usuário (rota gratuita quando
@@ -311,7 +332,7 @@ func (a *App) ImportarHTML(html, chave, urlConsulta string) (Importacao, error) 
 	if err != nil {
 		return Importacao{}, err
 	}
-	return Importacao{Compra: &compra, AvisoIA: statusIA}, nil
+	return Importacao{Compra: &compra, AvisoIA: statusIA, Aviso: avisoDataNota(c)}, nil
 }
 
 // AbrirConsulta abre a URL da NFC-e no navegador padrão do usuário.
@@ -324,7 +345,7 @@ func (a *App) AbrirConsulta(url string) error {
 }
 
 func (a *App) montarCompra(res extracao.Resultado, bruto, chave, caminho string) compras.Compra {
-	mercadoID, _ := a.cat.MercadoPorNome(res.NomeLoja)
+	mercadoID, _ := a.cat.MercadoPorNota(res.NomeLoja, res.CNPJ)
 	if chave == "" {
 		chave = res.ChaveAcesso
 	}
@@ -410,9 +431,8 @@ func (a *App) sugerirClassificacao(c *compras.Compra) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	sugestoes, uso, err := cl.Classificar(ctx, pedido)
-	if uso.TokensEntrada > 0 || uso.TokensSaida > 0 {
-		a.registrarUsoIA(uso)
-	}
+	// Toda chamada conta no orçamento, mesmo com usage zerado (estimativa no adaptador).
+	a.registrarUsoIA(uso)
 	if err != nil {
 		a.registrarStatusIA("erro", err.Error())
 		return "Sugestões de IA falharam: " + err.Error()
@@ -441,21 +461,25 @@ func (a *App) sugerirClassificacao(c *compras.Compra) string {
 			continue
 		}
 		// Só aceita ids que existem no catálogo: a IA não pode inventar produto/categoria.
+		aplicou := false
 		if s.ProdutoID > 0 && prodValidos[s.ProdutoID] {
 			it.ProdutoID = s.ProdutoID
 			it.NovoProdutoNome = ""
 			it.SugestaoIA = true
-			aplicadas++
+			aplicou = true
 		} else if strings.TrimSpace(s.NomeProduto) != "" {
 			// Produto novo proposto: nasce só quando o usuário confirmar a compra.
 			it.NovoProdutoNome = strings.TrimSpace(s.NomeProduto)
 			it.SugestaoIA = true
-			aplicadas++
+			aplicou = true
 		}
 		if s.CategoriaID > 0 && catValidas[s.CategoriaID] && it.CategoriaID == 0 {
 			it.CategoriaID = s.CategoriaID
 			it.SugestaoIA = true
-			aplicadas++
+			aplicou = true
+		}
+		if aplicou {
+			aplicadas++ // conta itens, não campos: produto+categoria no mesmo item = 1
 		}
 	}
 	if aplicadas == 0 {

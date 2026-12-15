@@ -1,8 +1,9 @@
 # Gestor de Mercado
 
-Compras de mercado a partir da **foto da nota fiscal**: extração dos itens por IA (Gemini ou
-DeepSeek/Qwen/OpenAI via chave de API), revisão obrigatória, classificação por categorias que
-**aprende com suas correções** (dicionário de aliases), dashboards de gasto e histórico de preços.
+Compras de mercado a partir da **foto da nota fiscal**: QR lido localmente + consulta SEFAZ
+(sem IA na extração), revisão obrigatória, classificação por categorias que **aprende com suas
+correções** (dicionário de aliases), dashboards de gasto e histórico de preços. A IA (Gemini ou
+OpenAI-compatível via chave de API) só sugere categoria/produto dos itens — nunca lê fotos.
 
 App desktop **Go + Wails v2 + SQLite** (puro Go, sem cgo no banco), frontend HTML/CSS/JS embutido
 (sem framework, sem build Node) — um executável fechado, no padrão do Orby. Plano completo em
@@ -18,21 +19,24 @@ go run ./cmd/gestor -banco /tmp/teste.db   # banco alternativo para testes
 ## Gerar o .app
 
 ```sh
-scripts/build.sh v0.1.0        # testes + vet + ícone + dist/Gestor de Mercado.app
+scripts/build.sh v0.5.1        # testes + vet + ícone + dist/Gestor de Mercado.app
 ```
 
-## Como a nota é lida (v0.3.0)
+## Como a nota é lida (v0.3.x)
 
 1. **QR local** (gozxing, puro Go): sem IA, sem rede, custo zero. A foto é convertida para PNG
    no navegador do app (resolve HEIC do iPhone).
-2. **SEFAZ-MG** pela URL do QR (HTTP puro, sem credenciais): itens exatos com EAN.
+2. **SEFAZ-MG** pela URL do QR (HTTP puro, sem credenciais): itens exatos da consulta
+   (nome, quantidade, unidade, valores), com EAN (8–14 dígitos) e CNPJ quando o portal os expõe.
+   Código interno de 7 dígitos não vira EAN.
 3. **Se não der dados** (sem QR, Cloudflare/captcha, layout): o app avisa e oferece
    **abrir a consulta no navegador + colar o HTML** (parser local), **usar a chave de 44 dígitos
    impressa na nota** (botão 🔑) ou **entrada manual**.
    *Nota: a SEFAZ-MG exige desafio Cloudflare para consultas automatizadas (confirmado com nota
    real); o caminho navegador + colar HTML é o que funciona sem IA.*
-4. **Gemini (ou outro provedor) só classifica**: sugestão de categoria/produto por texto,
-   com selo "IA" na revisão. **Nenhuma IA lê suas fotos.**
+4. **Gemini (ou outro provedor) só classifica**: sugestão de categoria, vínculo com produto
+   existente e **proposta de produto novo** ("✨ criar: …" na revisão) — o produto só nasce
+   quando você confirma a compra. Selo "IA" marca o que é sugestão. **Nenhuma IA lê suas fotos.**
 
 ## Configurar a IA
 
@@ -51,6 +55,9 @@ Sem chave, o app funciona normalmente com entrada manual de compras.
 - **Orçamento mensal em US$** (padrão 2,00) com uso real registrado (tokens reportados pela API);
   estourou → sugestões pausadas até o mês seguinte. Exibição em **US$ e R$** (cotação configurável;
   a conta Google cobra em BRL na taxa dela + impostos — nosso número é estimativa de orçamento).
+- **Uso honesto (auditoria 2026-12-15)**: thinking tokens do Gemini entram na saída orçada
+  (são cobrados como saída); chamadas cujo endpoint não reporta usage são estimadas
+  (~4 bytes/token) e **toda chamada conta** no orçamento — nada fica invisível.
 - **Kill switch** "Desligar IA completamente" e painel de uso (chamadas/tokens/custo/último erro).
 - O status da IA aparece na revisão e em Configurações: **nada falha em silêncio**.
 - Botão **🤖 Sugerir com IA** re-roda a classificação numa compra já salva com o modelo atual
@@ -63,16 +70,27 @@ Sem chave, o app funciona normalmente com entrada manual de compras.
 
 `~/Library/Application Support/GestorDeMercado/` — `dados.db` (SQLite), `config.json` (0600,
 contém a chave de API) e `notas/` (fotos originais). Backups automáticos antes de migrations em
-`backups/`.
+`backups/`. O `config.json` é gravado atomicamente (temp + rename); se corromper, o app abre com
+os padrões, preserva a cópia em `config.json.corrompido-*.bak` e avisa na tela.
 
 ## Estado do roadmap (PLANO.md §8)
 
-- **F0–F2 implementados + classificação por IA (v0.2.0) + hardening/exportação (v0.2.1)**:
-  schema/migrations/seed, catálogo (mercados/categorias/produtos/aliases), compra manual,
-  importação de foto com IA + revisão + confirmação com aprendizado de aliases,
-  **sugestão de categoria e produto por IA para itens desconhecidos (selo "IA" na revisão)**,
-  dashboard mensal por categoria, histórico de preços, estatísticas por mercado, configurações,
-  **exportação de cópia do banco (.db)** e proteção da chave de API (https obrigatório,
-  sem seguir redirects, config 0600).
-- **Próximos**: F3 QR NFC-e + SEFAZ-MG (spike com nota real), F4 servidor LAN para upload pelo
-  celular, F5 ranking de mercados por produto, F6 lista de compras por frequência.
+- **F0–F3 implementados** (v0.2.x–v0.3.x): schema/migrations/seed, catálogo, compra manual,
+  QR local + SEFAZ-MG + chave impressa + colar HTML (parser validado com HTML real de 37 itens),
+  revisão obrigatória com aprendizado de aliases, sugestão de categoria/produto por IA
+  (selo "IA", produto novo só ao confirmar), dashboard mensal por categoria, histórico de
+  preços, estatísticas por mercado, configurações, exportação de cópia do banco (.db).
+- **F5 parcial**: evolução de preços por produto e estatísticas por mercado prontos;
+  ranking de mercados **por produto** pendente.
+- **Hardening da auditoria (2026-12-15, v0.5.1 em desenvolvimento)**: correção de alias
+  reaponta o produto (upsert); total da compra derivado dos itens preparados e negativos
+  rejeitados; config atômico + fallback de corrupção; total pago da nota preservado com
+  desconto registrado (itens intactos) e desconto do mês visível no dashboard; "1.234"
+  interpretado como milhar; busca de produtos não contamina os selects do editor; duplo
+  clique guardado; `canonical_name` único (migration 006 funde duplicatas antigas);
+  orçamento de IA inclui thinking e chamadas sem usage; recover no leitor de QR, fim dos
+  arquivos órfãos, data de emissão ancorada com aviso, EAN/CNPJ no parser, mês sem truncamento,
+  confirmação antes de descartar edições, FK de categoria, quantidade zero respeitada,
+  backup periódico semanal + quick_check; 56 testes.
+- **Próximos**: F4 servidor LAN para upload pelo celular, F6 lista de compras por frequência
+  e ranking de mercados por produto.

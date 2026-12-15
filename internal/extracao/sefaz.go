@@ -58,6 +58,9 @@ func Consultar(ctx context.Context, url string) (Resultado, string, error) {
 
 var (
 	reDataHora = regexp.MustCompile(`(\d{2}/\d{2}/\d{4})[^\d]{0,8}(\d{2}:\d{2})?`)
+	reEmissao  = regexp.MustCompile(`(?i)emiss[ãa]o[^0-9]{0,20}(\d{2}/\d{2}/\d{4})[^\d]{0,8}(\d{2}:\d{2})?`)
+	reCNPJ     = regexp.MustCompile(`(?i)CNPJ:\s*([\d./-]+)`)
+	reEAN      = regexp.MustCompile(`(?i)c[óo]digo:?\s*(\d{8,14})\b`)
 	reValor    = regexp.MustCompile(`(?i)(?:valor total|total da nota|total \(r\$?\)|valor pago)[^0-9]{0,25}([\d.,]+)`)
 )
 
@@ -92,8 +95,15 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 			r.NomeLoja = strings.TrimSpace(linhaCNPJ.Prev().Text())
 		}
 	}
-	if m := reDataHora.FindStringSubmatch(html); m != nil {
+	// Data ancorada no rótulo de emissão quando existir: a primeira data solta do HTML
+	// pode ser de outro campo e jogaria a compra no mês errado.
+	if m := reEmissao.FindStringSubmatch(html); m != nil {
 		r.Data = dataBRparaISO(m[1], m[2])
+	} else if m := reDataHora.FindStringSubmatch(html); m != nil {
+		r.Data = dataBRparaISO(m[1], m[2])
+	}
+	if m := reCNPJ.FindStringSubmatch(html); m != nil {
+		r.CNPJ = reNaoDigito.ReplaceAllString(m[1], "")
 	}
 	// Forma de pagamento: "04 - Cartão de Débito" etc.
 	doc.Find("div").FilterFunction(func(_ int, s *goquery.Selection) bool {
@@ -138,6 +148,9 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 			return
 		}
 		it := ItemExtraido{Nome: nome, Unidade: "un", Quantidade: 1}
+		if m := reEAN.FindStringSubmatch(texto); m != nil {
+			it.EAN = m[1]
+		}
 		if m := regexp.MustCompile(`(?i)qtde?\.?:\s*([\d.,]+)`).FindStringSubmatch(texto); m != nil {
 			it.Quantidade = numeroBR(m[1])
 		}
@@ -188,6 +201,10 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 					it.TotalCentavos = centavosBR(m[1])
 				case i == 0 && t != "":
 					it.Nome = strings.TrimSpace(strings.Split(t, "(Código:")[0])
+					// Código interno do portal (7 díg.) não é EAN; só 8–14 díg. contam.
+					if m := reEAN.FindStringSubmatch(t); m != nil {
+						it.EAN = m[1]
+					}
 				}
 			})
 			if it.Nome != "" {
@@ -213,6 +230,8 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 					idx["nome"] = i
 				case strings.Contains(h, "qtd") || strings.Contains(h, "quant"):
 					idx["qtd"] = i
+				case strings.Contains(h, "ean") || strings.Contains(h, "código") || strings.Contains(h, "codigo"):
+					idx["ean"] = i
 				case strings.Contains(h, "unit"):
 					idx["unit"] = i
 				case strings.Contains(h, "un"):
@@ -241,6 +260,9 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 					return
 				}
 				it := ItemExtraido{Nome: nome, Unidade: "un", Quantidade: 1}
+				if v := reNaoDigito.ReplaceAllString(txt("ean"), ""); len(v) >= 8 && len(v) <= 14 {
+					it.EAN = v
+				}
 				if v := txt("qtd"); v != "" {
 					it.Quantidade = numeroBR(v)
 				}

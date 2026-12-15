@@ -1,5 +1,6 @@
-// Package extracao transforma a foto da nota em dados estruturados. Hoje via LLM com visão
-// (Gemini ou qualquer endpoint OpenAI-compatível); o QR/SEFAZ entra na F3 (PLANO.md §8).
+// Package extracao transforma a foto da nota em dados estruturados: QR local (gozxing) +
+// consulta SEFAZ (goquery), com chave impressa/colar HTML/manual como alternativas.
+// A IA (Gemini ou OpenAI-compatível) só classifica nomes em texto — nunca lê fotos.
 package extracao
 
 import (
