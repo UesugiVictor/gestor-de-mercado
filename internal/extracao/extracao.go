@@ -3,9 +3,6 @@
 package extracao
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
 	"math"
 	"net/http"
 	"strings"
@@ -35,21 +32,6 @@ type Resultado struct {
 	FormaPagamento string         `json:"payment_method"`
 	ChaveAcesso    string         `json:"access_key"`
 }
-
-// Extrator é um provedor de visão. A foto só sai da máquina aqui — a UI avisa e permite desligar.
-type Extrator interface {
-	Extrair(ctx context.Context, imagem []byte, mime string) (Resultado, error)
-}
-
-const prompt = `Você extrai dados de notas fiscais e cupons de supermercado brasileiros a partir da foto.
-Responda SOMENTE com um JSON válido neste formato exato:
-{"store_name":"nome do mercado","cnpj":"CNPJ se legível senão vazio","purchased_at":"AAAA-MM-DDTHH:MM (data/hora da compra; se só a data, use T00:00)","items":[{"name":"nome do item EXATAMENTE como impresso","quantity":1,"unit":"un|kg|g|L|ml","unit_price_cents":0,"total_cents":0,"ean":"código de barras se visível senão vazio"}],"total_cents":0,"payment_method":"dinheiro|crédito|débito|pix|vale|outro ou vazio","access_key":"chave de acesso de 44 dígitos se legível senão vazio"}
-Regras:
-- Todos os valores monetários em CENTAVOS inteiros (R$ 5,20 → 520). Nunca use float para dinheiro.
-- quantity: número de unidades ou peso (ex.: 0.35 para 350 g). unit: use kg/L para pesados, un para embalagens.
-- unit_price_cents é o preço por unidade/kg/L; total_cents é o valor total da linha.
-- Não invente itens: se um trecho estiver ilegível, omita o item. Não some nem arredonde o total da nota.
-- Inclua TODOS os itens visíveis, na ordem da nota. Descontos por item já devem estar refletidos no total da linha.`
 
 // sanitizar aplica defaults e recalcula o que der, sem inventar dados.
 func sanitizar(r Resultado) Resultado {
@@ -104,17 +86,4 @@ func limparCercas(texto string) string {
 		texto = strings.TrimSpace(texto)
 	}
 	return texto
-}
-
-// decodificarJSON aceita o JSON puro ou cercado de ```json … ```.
-func decodificarJSON(texto string) (Resultado, error) {
-	texto = limparCercas(texto)
-	var r Resultado
-	if err := json.Unmarshal([]byte(texto), &r); err != nil {
-		return r, fmt.Errorf("a resposta da IA não é o JSON esperado: %w", err)
-	}
-	if len(r.Itens) == 0 {
-		return r, fmt.Errorf("a IA não encontrou itens na foto; confira a imagem e tente de novo")
-	}
-	return sanitizar(r), nil
 }

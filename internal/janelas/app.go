@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -111,7 +110,12 @@ func (a *App) ExportarBanco() (string, error) {
 	return destino, nil
 }
 
-func (a *App) extrator() extracao.Extrator {
+// classificador é o único uso de IA do app: raciocínio sobre nomes (texto, sem foto).
+// Sem chave configurada, devolve nil e a importação segue sem sugestões.
+func (a *App) classificador() extracao.Classificador {
+	if a.cfg.ChaveAPI == "" {
+		return nil
+	}
 	if a.cfg.Provedor == "openai" {
 		return &extracao.OpenAI{BaseURL: a.cfg.BaseURL, Chave: a.cfg.ChaveAPI, Modelo: a.cfg.Modelo}
 	}
@@ -173,25 +177,33 @@ func (a *App) ImagemDaNota(id int64) (string, error) {
 	return "data:" + http.DetectContentType(dados) + ";base64," + base64.StdEncoding.EncodeToString(dados), nil
 }
 
-// ImportarFoto recebe a foto em base64, salva o original, extrai os itens com o provedor
-// configurado e grava um rascunho (status review) para a tela de revisão.
-func (a *App) ImportarFoto(b64, nomeArquivo string) (compras.Compra, error) {
-	if a.cfg.ChaveAPI == "" {
-		return compras.Compra{}, fmt.Errorf("configure a chave da API em Configurações antes de importar fotos")
-	}
+// Importacao é o resultado da tentativa de importar uma nota: compra pronta para revisão,
+// ou aviso de que não deu (QR ilegível / SEFAZ sem dados) com os caminhos alternativos.
+type Importacao struct {
+	Compra        *compras.Compra `json:"compra"`
+	PrecisaManual bool            `json:"precisa_manual"`
+	Aviso         string          `json:"aviso"`
+	URLConsulta   string          `json:"url_consulta"`
+	Chave         string          `json:"chave"`
+}
+
+// ImportarFoto lê o QR LOCALMENTE (gozxing, sem IA), consulta a SEFAZ pela URL do QR e
+// grava um rascunho para revisão. Se não der dados, avisa e oferece manual/colar HTML —
+// nenhuma IA lê a foto (decisão do usuário: Gemini só para raciocínio).
+func (a *App) ImportarFoto(b64, nomeArquivo string) (Importacao, error) {
 	if i := strings.Index(b64, ","); strings.HasPrefix(b64, "data:") && i > 0 {
 		b64 = b64[i+1:]
 	}
 	imagem, err := base64.StdEncoding.DecodeString(b64)
 	if err != nil {
-		return compras.Compra{}, fmt.Errorf("imagem inválida: %w", err)
+		return Importacao{}, fmt.Errorf("imagem inválida: %w", err)
 	}
 	if len(imagem) == 0 || len(imagem) > 20<<20 {
-		return compras.Compra{}, fmt.Errorf("a imagem deve ter entre 1 byte e 20 MB")
+		return Importacao{}, fmt.Errorf("a imagem deve ter entre 1 byte e 20 MB")
 	}
 	mime := http.DetectContentType(imagem)
 	if !strings.HasPrefix(mime, "image/") {
-		return compras.Compra{}, fmt.Errorf("o arquivo não é uma imagem (%s)", mime)
+		return Importacao{}, fmt.Errorf("o arquivo não é uma imagem (%s)", mime)
 	}
 	ext := map[string]string{"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}[mime]
 	if ext == "" {
@@ -201,40 +213,112 @@ func (a *App) ImportarFoto(b64, nomeArquivo string) (compras.Compra, error) {
 	_, _ = rand.Read(sufixo)
 	caminho := filepath.Join(a.pasta, "notas", time.Now().Format("2006-01-02-150405")+"-"+hex.EncodeToString(sufixo)+ext)
 	if err := os.MkdirAll(filepath.Dir(caminho), 0700); err != nil {
-		return compras.Compra{}, err
+		return Importacao{}, err
 	}
 	if err := os.WriteFile(caminho, imagem, 0600); err != nil {
-		return compras.Compra{}, err
+		return Importacao{}, err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
-	defer cancel()
-	res, err := a.extrator().Extrair(ctx, imagem, mime)
+	texto, err := extracao.DecodificarQR(imagem)
 	if err != nil {
 		_ = os.Remove(caminho)
-		return compras.Compra{}, err
+		return Importacao{PrecisaManual: true, Aviso: "Não consegui ler o QR code desta foto. Tente uma foto nítida e inteira do QR, ou insira a compra manualmente."}, nil
 	}
-	if res.ChaveAcesso != "" {
-		if jaExiste, _ := a.comp.ChaveJaExiste(res.ChaveAcesso); jaExiste {
+	payload, err := extracao.ParsearPayload(texto)
+	if err != nil {
+		_ = os.Remove(caminho)
+		return Importacao{PrecisaManual: true, Aviso: "O QR foi lido, mas não contém URL de consulta nem chave de acesso. Insira a compra manualmente."}, nil
+	}
+	if payload.Chave != "" {
+		if ja, _ := a.comp.ChaveJaExiste(payload.Chave); ja {
 			_ = os.Remove(caminho)
-			return compras.Compra{}, fmt.Errorf("esta nota já foi importada (chave de acesso %s…)", res.ChaveAcesso[:12])
+			return Importacao{Aviso: "Esta nota já foi importada (chave " + payload.Chave[:12] + "…)."}, nil
 		}
 	}
-	mercadoID, err := a.cat.MercadoPorNome(res.NomeLoja)
-	if err != nil {
-		return compras.Compra{}, err
+	var res extracao.Resultado
+	var bruto string
+	var errSefaz error
+	if payload.URL != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		res, bruto, errSefaz = extracao.Consultar(ctx, payload.URL)
+		cancel()
+	} else {
+		errSefaz = fmt.Errorf("o QR não trouxe URL de consulta")
 	}
-	bruto, _ := json.Marshal(res)
+	if errSefaz != nil {
+		// Guarda o HTML bruto ao lado da foto para reprocessar/afinar o parser depois.
+		if bruto != "" {
+			_ = os.WriteFile(caminho+".html", []byte(bruto), 0600)
+		}
+		return Importacao{
+			PrecisaManual: true,
+			Aviso:         "A consulta à SEFAZ não devolveu os itens: " + errSefaz.Error() + ". Abra a consulta no navegador (passe o desafio se houver) e cole o HTML da página, ou insira manualmente.",
+			URLConsulta:   payload.URL,
+			Chave:         payload.Chave,
+		}, nil
+	}
+	c := a.montarCompra(res, bruto, payload.Chave, caminho)
+	a.sugerirClassificacao(&c)
+	id, err := a.comp.Criar(c)
+	if err != nil {
+		return Importacao{}, err
+	}
+	compra, err := a.comp.Obter(id)
+	if err != nil {
+		return Importacao{}, err
+	}
+	return Importacao{Compra: &compra}, nil
+}
+
+// ImportarHTML processa o HTML da consulta SEFAZ colado pelo usuário (rota gratuita quando
+// o portal exige desafio anti-bot: o humano passa no navegador, o app parseia local).
+func (a *App) ImportarHTML(html, chave, urlConsulta string) (Importacao, error) {
+	res, err := extracao.ParsearHTML(html, urlConsulta)
+	if err != nil {
+		return Importacao{}, fmt.Errorf("não consegui extrair itens deste HTML: %w", err)
+	}
+	if res.ChaveAcesso != "" {
+		if ja, _ := a.comp.ChaveJaExiste(res.ChaveAcesso); ja {
+			return Importacao{}, fmt.Errorf("esta nota já foi importada (chave %s…)", res.ChaveAcesso[:12])
+		}
+	}
+	c := a.montarCompra(res, html, chave, "")
+	a.sugerirClassificacao(&c)
+	id, err := a.comp.Criar(c)
+	if err != nil {
+		return Importacao{}, err
+	}
+	compra, err := a.comp.Obter(id)
+	if err != nil {
+		return Importacao{}, err
+	}
+	return Importacao{Compra: &compra}, nil
+}
+
+// AbrirConsulta abre a URL da NFC-e no navegador padrão do usuário.
+func (a *App) AbrirConsulta(url string) error {
+	if url == "" {
+		return fmt.Errorf("sem URL de consulta para abrir")
+	}
+	runtime.BrowserOpenURL(a.ctx, url)
+	return nil
+}
+
+func (a *App) montarCompra(res extracao.Resultado, bruto, chave, caminho string) compras.Compra {
+	mercadoID, _ := a.cat.MercadoPorNome(res.NomeLoja)
+	if chave == "" {
+		chave = res.ChaveAcesso
+	}
 	c := compras.Compra{
 		MercadoID:      mercadoID,
 		Data:           res.Data,
 		TotalCentavos:  res.TotalCentavos,
 		FormaPagamento: res.FormaPagamento,
-		ChaveAcesso:    res.ChaveAcesso,
-		Origem:         "llm",
+		ChaveAcesso:    chave,
+		Origem:         "qrcode",
 		Status:         "review",
 		CaminhoImagem:  caminho,
-		ExtracaoBruta:  string(bruto),
+		ExtracaoBruta:  bruto,
 	}
 	for _, it := range res.Itens {
 		produtoID, _ := a.cat.ProdutoPorEAN(it.EAN)
@@ -250,20 +334,15 @@ func (a *App) ImportarFoto(b64, nomeArquivo string) (compras.Compra, error) {
 			TotalCentavos:         it.TotalCentavos,
 		})
 	}
-	a.sugerirClassificacao(&c)
-	id, err := a.comp.Criar(c)
-	if err != nil {
-		return compras.Compra{}, err
-	}
-	return a.comp.Obter(id)
+	return c
 }
 
 // sugerirClassificacao pede à IA (só texto, sem foto) categoria e produto para os itens
 // desconhecidos. É sugestão: vai marcada para a revisão e só vira aprendizado ao confirmar.
 // Se falhar, a importação segue sem sugestões — a extração já deu certo.
 func (a *App) sugerirClassificacao(c *compras.Compra) {
-	cl, ok := a.extrator().(extracao.Classificador)
-	if !ok {
+	cl := a.classificador()
+	if cl == nil {
 		return
 	}
 	var desconhecidos []string

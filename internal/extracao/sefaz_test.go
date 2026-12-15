@@ -1,0 +1,86 @@
+package extracao
+
+import (
+	"errors"
+	"testing"
+)
+
+const fixtureTabResult = `<html><body>
+<div class="txtTopo">MERCADO TESTE LTDA</div>
+<div>Emissão: 10/12/2026 18:30:00</div>
+<table id="tabResult">
+<tr><td><span class="txtTit">LEIT INT PIRAC 1L</span></td>
+<td><span class="qtd">Qtde.:2</span><span>UN: UN</span><span class="vlUnit">Vl. Unit.: 5,20</span></td>
+<td><span class="valor">10,40</span></td></tr>
+<tr><td><span class="txtTit">BANANA PRATA KG</span></td>
+<td><span class="qtd">Qtde.:0,350</span><span>UN: KG</span><span class="vlUnit">Vl. Unit.: 8,00</span></td>
+<td><span class="valor">2,80</span></td></tr>
+</table>
+<div>Valor total R$ 13,20</div>
+</body></html>`
+
+const fixtureTabelaCabecalho = `<html><body>
+<table>
+<tr><th>Descrição</th><th>Qtd</th><th>Un</th><th>Vl Unit</th><th>Total</th></tr>
+<tr><td>ARROZ T1 5KG</td><td>1</td><td>UN</td><td>25,00</td><td>25,00</td></tr>
+</table>
+</body></html>`
+
+func TestParsearHTMLTabResult(t *testing.T) {
+	url := "http://nfce.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml?p=31261200000000000000000000000000000000000000|2|1"
+	r, err := ParsearHTML(fixtureTabResult, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.NomeLoja != "MERCADO TESTE LTDA" || r.Data != "2026-12-10T18:30" || r.TotalCentavos != 1320 {
+		t.Fatalf("cabeçalho errado: %+v", r)
+	}
+	if len(r.Itens) != 2 {
+		t.Fatalf("itens = %d", len(r.Itens))
+	}
+	if r.Itens[0].PrecoUnitarioCentavos != 520 || r.Itens[0].TotalCentavos != 1040 || r.Itens[0].Quantidade != 2 {
+		t.Fatalf("item 0 errado: %+v", r.Itens[0])
+	}
+	if r.Itens[1].Quantidade != 0.35 || r.Itens[1].Unidade != "kg" || r.Itens[1].TotalCentavos != 280 {
+		t.Fatalf("item pesado errado: %+v", r.Itens[1])
+	}
+	if r.ChaveAcesso != "31261200000000000000000000000000000000000000" {
+		t.Fatalf("chave não veio da URL: %q", r.ChaveAcesso)
+	}
+}
+
+func TestParsearHTMLTabelaCabecalho(t *testing.T) {
+	r, err := ParsearHTML(fixtureTabelaCabecalho, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Itens) != 1 || r.Itens[0].Nome != "ARROZ T1 5KG" || r.Itens[0].TotalCentavos != 2500 {
+		t.Fatalf("itens: %+v", r.Itens)
+	}
+	if r.Itens[0].PrecoUnitarioCentavos != 2500 {
+		t.Fatalf("coluna Vl Unit mapeada errado: %+v", r.Itens[0])
+	}
+}
+
+func TestParsearHTMLDesafioCloudflare(t *testing.T) {
+	html := `<html><script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script></html>`
+	_, err := ParsearHTML(html, "")
+	if !errors.Is(err, ErrDesafio) {
+		t.Fatalf("esperava ErrDesafio, veio %v", err)
+	}
+}
+
+func TestParsearHTMLSemItens(t *testing.T) {
+	if _, err := ParsearHTML("<html><body>página qualquer</body></html>", ""); err == nil {
+		t.Fatal("esperava erro sem tabela de itens")
+	}
+}
+
+func TestNumeroBR(t *testing.T) {
+	casos := map[string]int64{"5,20": 520, "1.234,56": 123456, "13.20": 1320, "0,35": 35}
+	for s, esperado := range casos {
+		if v := centavosBR(s); v != esperado {
+			t.Errorf("centavosBR(%q) = %d, esperava %d", s, v, esperado)
+		}
+	}
+}
