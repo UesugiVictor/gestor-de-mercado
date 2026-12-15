@@ -69,10 +69,14 @@ async function salvarConfig(silencioso) {
     cotacao_dolar_brl: parseFloat(document.getElementById('cfg-cotacao').value) || 5.5,
     ia_desligada: document.getElementById('cfg-ia-desligada').checked,
   };
-  await chamar('SalvarConfig', c);
-  if (!silencioso) {
+  if (silencioso) { await chamar('SalvarConfig', c); return; } // quem chamou trata o erro
+  try {
+    await chamar('SalvarConfig', c);
     toast('Configuração salva.');
     await carregarConfig();
+  } catch (e) {
+    // Ex.: orçamento/cotação fora dos limites — o Go recusa e explica.
+    toast(String(e), 'erro', 8000);
   }
 }
 

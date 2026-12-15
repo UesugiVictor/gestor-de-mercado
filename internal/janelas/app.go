@@ -8,10 +8,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -25,15 +28,20 @@ import (
 )
 
 type App struct {
-	pasta        string
-	versao       string
-	db           *banco.DB
-	cat          *catalogo.Servico
-	comp         *compras.Servico
-	ana          *analises.Servico
+	pasta  string
+	versao string
+	db     *banco.DB
+	cat    *catalogo.Servico
+	comp   *compras.Servico
+	ana    *analises.Servico
+	// O Wails v2 roda cada método ligado numa goroutine própria: importação/classificação
+	// leem o cfg enquanto SalvarConfig o troca. Leitura só por config() (cópia sob RLock).
+	cfgMu        sync.RWMutex
 	cfg          config.Config
 	ctx          context.Context
 	avisoInicial string
+	// fabricaIA troca o adaptador real de IA por um falso nos testes; nil em produção.
+	fabricaIA func(config.Config) extracao.Classificador
 }
 
 func NovoApp(pasta, caminhoDB, versao string) (*App, error) {
@@ -65,7 +73,7 @@ func NovoApp(pasta, caminhoDB, versao string) (*App, error) {
 }
 
 func (a *App) startup(ctx context.Context) { a.ctx = ctx }
-func (a *App) shutdown(context.Context)      { _ = a.db.Fechar() }
+func (a *App) shutdown(context.Context)    { _ = a.db.Fechar() }
 
 func (a *App) Versao() string { return a.versao }
 
@@ -74,9 +82,29 @@ func (a *App) AvisoInicial() string { return a.avisoInicial }
 
 // ---- Configuração ----
 
-func (a *App) ObterConfig() config.Config { return a.cfg }
+// config devolve uma cópia da configuração atual: quem lê trabalha com um retrato
+// consistente (provedor + chave + orçamento da mesma versão), mesmo se SalvarConfig rodar.
+func (a *App) config() config.Config {
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	return a.cfg
+}
+
+func (a *App) ObterConfig() config.Config { return a.config() }
+
+// Tetos de sanidade: valor digitado errado (1e9, NaN) desligaria o portão de orçamento
+// ou faria a estimativa em reais virar lixo na tela.
+const (
+	maxOrcamentoMensalUSD = 1000
+	maxCotacaoDolarBRL    = 100
+)
 
 func (a *App) SalvarConfig(c config.Config) error {
+	// Espaço colado junto com a chave/URL quebra a autenticação sem mensagem clara.
+	c.Provedor = strings.TrimSpace(c.Provedor)
+	c.ChaveAPI = strings.TrimSpace(c.ChaveAPI)
+	c.Modelo = strings.TrimSpace(c.Modelo)
+	c.BaseURL = strings.TrimSpace(c.BaseURL)
 	if c.Provedor != "gemini" && c.Provedor != "openai" {
 		return fmt.Errorf("provedor inválido: use gemini ou openai")
 	}
@@ -85,6 +113,16 @@ func (a *App) SalvarConfig(c config.Config) error {
 			return err
 		}
 	}
+	if !finitoEntre(c.OrcamentoMensalUSD, maxOrcamentoMensalUSD) {
+		return fmt.Errorf("orçamento mensal de IA inválido: use um valor maior que zero e até US$ %d", maxOrcamentoMensalUSD)
+	}
+	if !finitoEntre(c.CotacaoDolarBRL, maxCotacaoDolarBRL) {
+		return fmt.Errorf("cotação do dólar inválida: use um valor maior que zero e até R$ %d", maxCotacaoDolarBRL)
+	}
+	// Grava o arquivo e troca a memória sob o mesmo Lock: dois salvamentos simultâneos
+	// não deixam disco e memória com versões diferentes.
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
 	if err := config.Salvar(a.pasta, c); err != nil {
 		return err
 	}
@@ -92,13 +130,19 @@ func (a *App) SalvarConfig(c config.Config) error {
 	return nil
 }
 
+// finitoEntre diz se v é finito, > 0 e ≤ max.
+func finitoEntre(v, max float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 && v <= max
+}
+
 func (a *App) TestarConexao() error {
+	cfg := a.config()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if a.cfg.Provedor == "openai" {
-		return extracao.TestarChaveOpenAI(ctx, a.cfg.BaseURL, a.cfg.ChaveAPI)
+	if cfg.Provedor == "openai" {
+		return extracao.TestarChaveOpenAI(ctx, cfg.BaseURL, cfg.ChaveAPI)
 	}
-	return extracao.TestarChaveGemini(ctx, a.cfg.ChaveAPI)
+	return extracao.TestarChaveGemini(ctx, cfg.ChaveAPI)
 }
 
 // ExportarBanco salva uma cópia consistente do banco (.db) onde o usuário escolher.
@@ -123,14 +167,17 @@ func (a *App) ExportarBanco() (string, error) {
 
 // classificador é o único uso de IA do app: raciocínio sobre nomes (texto, sem foto).
 // Sem chave configurada, devolve nil e a importação segue sem sugestões.
-func (a *App) classificador() extracao.Classificador {
-	if a.cfg.ChaveAPI == "" {
+func (a *App) classificador(cfg config.Config) extracao.Classificador {
+	if cfg.ChaveAPI == "" {
 		return nil
 	}
-	if a.cfg.Provedor == "openai" {
-		return &extracao.OpenAI{BaseURL: a.cfg.BaseURL, Chave: a.cfg.ChaveAPI, Modelo: a.cfg.Modelo}
+	if a.fabricaIA != nil {
+		return a.fabricaIA(cfg)
 	}
-	return &extracao.Gemini{Chave: a.cfg.ChaveAPI, Modelo: a.cfg.Modelo}
+	if cfg.Provedor == "openai" {
+		return &extracao.OpenAI{BaseURL: cfg.BaseURL, Chave: cfg.ChaveAPI, Modelo: cfg.Modelo}
+	}
+	return &extracao.Gemini{Chave: cfg.ChaveAPI, Modelo: cfg.Modelo}
 }
 
 // ---- Dashboard / análises ----
@@ -153,16 +200,21 @@ func (a *App) ObterCompra(id int64) (compras.Compra, error) { return a.comp.Obte
 
 func (a *App) PendentesDeRevisao() (int, error) { return a.comp.PendentesDeRevisao() }
 
-// SalvarCompraManual grava a compra digitada já como confirmada e aprende os aliases.
+// SalvarCompraManual grava a compra digitada e a confirma (aprende os aliases). Nasce
+// como rascunho e só vira confirmada no Confirmar; se ele falhar, o rascunho é apagado —
+// senão a nova tentativa do usuário criaria uma compra DUPLICADA.
 func (a *App) SalvarCompraManual(c compras.Compra) (int64, error) {
 	c.Origem = "manual"
-	c.Status = "confirmed"
+	c.Status = "review"
+	// Manual não tem foto; um caminho vindo da tela seria apagado pelo Excluir abaixo.
+	c.CaminhoImagem = ""
 	id, err := a.comp.Criar(c)
 	if err != nil {
 		return 0, err
 	}
 	c.ID = id
 	if err := a.comp.Confirmar(c); err != nil {
+		_ = a.comp.Excluir(id)
 		return 0, err
 	}
 	return id, nil
@@ -244,10 +296,53 @@ func (a *App) ImportarFoto(b64, nomeArquivo string) (Importacao, error) {
 	if payload.Chave != "" {
 		if ja, _ := a.comp.ChaveJaExiste(payload.Chave); ja {
 			_ = os.Remove(caminho)
-			return Importacao{Aviso: "Esta nota já foi importada (chave " + payload.Chave[:12] + "…)."}, nil
+			return Importacao{Aviso: "Esta nota já foi importada (chave " + resumoChave(payload.Chave) + ")."}, nil
 		}
 	}
-	return a.consultarSEFAZ(payload.URL, payload.Chave, caminho)
+	url, ok := urlDeConsulta(payload)
+	if !ok {
+		// QR de terceiros apontando para fora da SEFAZ: não busca nem oferece abrir no
+		// navegador (URLConsulta vazia esconde o botão) — só as rotas seguras.
+		_ = os.Remove(caminho)
+		return Importacao{
+			PrecisaManual: true,
+			Aviso:         "O QR aponta para um endereço que não é portal da SEFAZ (" + hostDe(payload.URL) + "); por segurança o app não consulta nem abre esse endereço. Digite a chave impressa na nota, cole o HTML da consulta feita no portal da SEFAZ ou insira a compra manualmente.",
+			Chave:         payload.Chave,
+		}, nil
+	}
+	return a.consultarSEFAZ(url, payload.Chave, caminho)
+}
+
+// urlDeConsulta decide o que buscar a partir do QR. URL de portal .gov.br vale como veio;
+// fora disso (ou sem URL), uma chave válida de MG ainda dá a consulta oficial montada
+// pelo app. ok=false: a URL do QR não é da SEFAZ e não há como trocá-la por uma segura.
+func urlDeConsulta(p extracao.PayloadQR) (url string, ok bool) {
+	if p.URL != "" && extracao.URLConsultaPermitida(p.URL) {
+		return p.URL, true
+	}
+	if extracao.ChaveValida(p.Chave) && extracao.UFDaChave(p.Chave) == extracao.CodigoUFMG {
+		return extracao.URLConsultaMG(p.Chave), true
+	}
+	if p.URL != "" {
+		return "", false
+	}
+	return "", true // sem URL: consultarSEFAZ cai no aviso com as rotas manuais
+}
+
+// hostDe devolve só o host da URL para o aviso (a URL inteira do QR pode ser enorme).
+func hostDe(raw string) string {
+	if u, err := neturl.Parse(strings.TrimSpace(raw)); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return "endereço inválido"
+}
+
+// resumoChave encurta a chave para mensagens ("312612…") sem nunca fatiar além do tamanho.
+func resumoChave(k string) string {
+	if len(k) <= 12 {
+		return k
+	}
+	return k[:12] + "…"
 }
 
 // ImportarPorChave usa a chave de acesso IMPRESSA na nota — rota gratuita quando o QR não
@@ -258,7 +353,15 @@ func (a *App) ImportarPorChave(chave string) (Importacao, error) {
 		return Importacao{}, err
 	}
 	if ja, _ := a.comp.ChaveJaExiste(k); ja {
-		return Importacao{Aviso: "Esta nota já foi importada (chave " + k[:12] + "…)."}, nil
+		return Importacao{Aviso: "Esta nota já foi importada (chave " + resumoChave(k) + ")."}, nil
+	}
+	// A URL montada é a do portal de MG: chave de outro estado lá só daria erro.
+	if uf := extracao.UFDaChave(k); uf != extracao.CodigoUFMG {
+		return Importacao{
+			PrecisaManual: true,
+			Aviso:         "A consulta automática só cobre MG (código da UF na chave: " + uf + "); cole o HTML da consulta do seu estado ou insira manualmente.",
+			Chave:         k,
+		}, nil
 	}
 	return a.consultarSEFAZ(extracao.URLConsultaMG(k), k, "")
 }
@@ -281,6 +384,9 @@ func (a *App) consultarSEFAZ(url, chave, caminho string) (Importacao, error) {
 		if caminho != "" {
 			_ = os.Remove(caminho)
 		}
+		if !extracao.URLConsultaPermitida(url) {
+			url = "" // o botão "abrir no navegador" só abre portal da SEFAZ
+		}
 		return Importacao{
 			PrecisaManual: true,
 			Aviso:         "A consulta à SEFAZ não devolveu os itens: " + errSefaz.Error() + ". Abra a consulta no navegador (passe o desafio se houver) e cole o HTML da página, ou insira manualmente.",
@@ -288,10 +394,32 @@ func (a *App) consultarSEFAZ(url, chave, caminho string) (Importacao, error) {
 			Chave:         chave,
 		}, nil
 	}
+	if chave == "" && extracao.ChaveValida(res.ChaveAcesso) {
+		chave = res.ChaveAcesso
+	}
+	return a.gravarRascunho(res, bruto, chave, caminho)
+}
+
+// gravarRascunho monta a compra, pede as sugestões de IA e grava o rascunho para revisão.
+// Duplicata é barrada ANTES da IA (não gasta orçamento com nota já importada). Se a
+// gravação falhar, a foto salva em notas/ é removida: sem compra, ela ficaria órfã.
+func (a *App) gravarRascunho(res extracao.Resultado, bruto, chave, caminho string) (Importacao, error) {
+	removerFoto := func() {
+		if caminho != "" {
+			_ = os.Remove(caminho)
+		}
+	}
+	if chave != "" {
+		if ja, _ := a.comp.ChaveJaExiste(chave); ja {
+			removerFoto()
+			return Importacao{Aviso: "Esta nota já foi importada (chave " + resumoChave(chave) + ")."}, nil
+		}
+	}
 	c := a.montarCompra(res, bruto, chave, caminho)
 	statusIA := a.sugerirClassificacao(&c)
 	id, err := a.comp.Criar(c)
 	if err != nil {
+		removerFoto()
 		return Importacao{}, err
 	}
 	compra, err := a.comp.Obter(id)
@@ -317,28 +445,31 @@ func (a *App) ImportarHTML(html, chave, urlConsulta string) (Importacao, error) 
 	if err != nil {
 		return Importacao{}, fmt.Errorf("não consegui extrair itens deste HTML: %w", err)
 	}
-	if res.ChaveAcesso != "" {
-		if ja, _ := a.comp.ChaveJaExiste(res.ChaveAcesso); ja {
-			return Importacao{}, fmt.Errorf("esta nota já foi importada (chave %s…)", res.ChaveAcesso[:12])
+	// Chave efetiva: a da página vence; senão a que a tela trouxe (do QR/digitada), se
+	// válida. É ela que vai para o dedup E para a compra — antes o dedup olhava só a da
+	// página e a compra gravava a da tela, deixando passar nota repetida.
+	efetiva := ""
+	if extracao.ChaveValida(res.ChaveAcesso) {
+		efetiva = res.ChaveAcesso
+	} else if k, err := extracao.NormalizarChave(chave); err == nil {
+		efetiva = k
+	}
+	if efetiva != "" {
+		if ja, _ := a.comp.ChaveJaExiste(efetiva); ja {
+			return Importacao{}, fmt.Errorf("esta nota já foi importada (chave %s)", resumoChave(efetiva))
 		}
 	}
-	c := a.montarCompra(res, html, chave, "")
-	statusIA := a.sugerirClassificacao(&c)
-	id, err := a.comp.Criar(c)
-	if err != nil {
-		return Importacao{}, err
-	}
-	compra, err := a.comp.Obter(id)
-	if err != nil {
-		return Importacao{}, err
-	}
-	return Importacao{Compra: &compra, AvisoIA: statusIA, Aviso: avisoDataNota(c)}, nil
+	return a.gravarRascunho(res, html, efetiva, "")
 }
 
-// AbrirConsulta abre a URL da NFC-e no navegador padrão do usuário.
+// AbrirConsulta abre a URL da NFC-e no navegador padrão do usuário. Só portal da SEFAZ
+// (.gov.br): a URL pode ter vindo de um QR de terceiros.
 func (a *App) AbrirConsulta(url string) error {
 	if url == "" {
 		return fmt.Errorf("sem URL de consulta para abrir")
+	}
+	if !extracao.URLConsultaPermitida(url) {
+		return fmt.Errorf("por segurança só abro endereços de portais da SEFAZ (.gov.br)")
 	}
 	runtime.BrowserOpenURL(a.ctx, url)
 	return nil
@@ -361,7 +492,9 @@ func (a *App) montarCompra(res extracao.Resultado, bruto, chave, caminho string)
 		ExtracaoBruta:  bruto,
 	}
 	for _, it := range res.Itens {
-		produtoID, _ := a.cat.ProdutoPorEAN(it.EAN)
+		// O catálogo guarda o EAN só com dígitos; "789 1234…" ou "SEM GTIN" da nota
+		// precisam da mesma forma para casar (ou virar vazio).
+		produtoID, _ := a.cat.ProdutoPorEAN(soDigitos(it.EAN))
 		if produtoID == 0 {
 			produtoID, _ = a.cat.ProdutoPorAlias(it.Nome)
 		}
@@ -377,34 +510,69 @@ func (a *App) montarCompra(res extracao.Resultado, bruto, chave, caminho string)
 	return c
 }
 
+func soDigitos(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return r
+		}
+		return -1
+	}, s)
+}
+
+// maxNomesIA é o teto de nomes por chamada (espelha o do adaptador em extracao).
+const maxNomesIA = 60
+
 // sugerirClassificacao é o ÚNICO ponto de chamada de IA do app: só texto, sem foto,
 // 1 chamada por importação, com tetos (60 nomes / 300 produtos / 8192 tokens de saída)
 // e portão de orçamento mensal. Devolve um status legível para a tela — nada falha em
 // silêncio. É sugestão: vai marcada para a revisão e só vira aprendizado ao confirmar.
 func (a *App) sugerirClassificacao(c *compras.Compra) string {
-	cl := a.classificador()
+	// Um retrato só: provedor, chave e orçamento da mesma versão da config, mesmo que
+	// o usuário salve Configurações no meio da importação.
+	cfg := a.config()
+	cl := a.classificador(cfg)
 	switch {
 	case cl == nil:
 		a.registrarStatusIA("sem chave", "")
 		return "IA não configurada: sem chave em Configurações."
-	case a.cfg.IADesligada:
+	case cfg.IADesligada:
 		a.registrarStatusIA("desligada", "")
 		return "IA desligada nas Configurações."
-	case !a.iaDentroDoOrcamento():
+	case !a.iaDentroDoOrcamento(cfg):
 		a.registrarStatusIA("orçamento atingido", "")
 		return "Orçamento de IA do mês atingido — sugestões pausadas até o mês seguinte."
 	}
+	// Nomes repetidos na nota (mesmo item em 2 linhas) vão uma vez só: economiza tokens
+	// e o casamento de volta já é pelo nome normalizado.
 	var desconhecidos []string
+	enviados := map[string]bool{}
 	for _, it := range c.Itens {
-		if it.ProdutoID == 0 {
-			desconhecidos = append(desconhecidos, it.NomeBruto)
+		k := catalogo.Normalizar(it.NomeBruto)
+		if it.ProdutoID != 0 || k == "" || enviados[k] {
+			continue
 		}
+		enviados[k] = true
+		desconhecidos = append(desconhecidos, it.NomeBruto)
 	}
 	if len(desconhecidos) == 0 {
 		return "Todos os itens já têm produto conhecido — nada a sugerir."
 	}
-	if len(desconhecidos) > 60 {
-		desconhecidos = desconhecidos[:60]
+	// Acima do teto, manda os primeiros e diz quantos itens ficaram de fora (o usuário
+	// pode apertar "Sugerir" de novo depois de confirmar parte deles).
+	sufixo := ""
+	if len(desconhecidos) > maxNomesIA {
+		for _, n := range desconhecidos[maxNomesIA:] {
+			delete(enviados, catalogo.Normalizar(n))
+		}
+		desconhecidos = desconhecidos[:maxNomesIA]
+		fora := 0
+		for _, it := range c.Itens {
+			k := catalogo.Normalizar(it.NomeBruto)
+			if it.ProdutoID == 0 && k != "" && !enviados[k] {
+				fora++
+			}
+		}
+		sufixo = fmt.Sprintf(" — %d itens ficaram sem sugestão pelo teto de %d por chamada", fora, maxNomesIA)
 	}
 	cats, err := a.cat.ListarCategorias()
 	if err != nil {
@@ -432,10 +600,10 @@ func (a *App) sugerirClassificacao(c *compras.Compra) string {
 	defer cancel()
 	sugestoes, uso, err := cl.Classificar(ctx, pedido)
 	// Toda chamada conta no orçamento, mesmo com usage zerado (estimativa no adaptador).
-	a.registrarUsoIA(uso)
+	a.registrarUsoIA(uso, cfg.Provedor)
 	if err != nil {
 		a.registrarStatusIA("erro", err.Error())
-		return "Sugestões de IA falharam: " + err.Error()
+		return "Sugestões de IA falharam: " + err.Error() + sufixo
 	}
 	porNome := map[string]extracao.Sugestao{}
 	for _, s := range sugestoes {
@@ -484,10 +652,10 @@ func (a *App) sugerirClassificacao(c *compras.Compra) string {
 	}
 	if aplicadas == 0 {
 		a.registrarStatusIA("sem casamento", "")
-		return "A IA respondeu, mas nenhuma sugestão casou com os itens desta nota."
+		return "A IA respondeu, mas nenhuma sugestão casou com os itens desta nota" + sufixo + "."
 	}
 	a.registrarStatusIA(fmt.Sprintf("%d sugestões aplicadas", aplicadas), "")
-	return fmt.Sprintf("%d sugestão(ões) de categoria/produto aplicadas — selo IA na revisão.", aplicadas)
+	return fmt.Sprintf("%d sugestão(ões) de categoria/produto aplicadas — selo IA na revisão", aplicadas) + sufixo + "."
 }
 
 // ResultadoIA agrupa compra + status num struct único: o Wails v2 não serializa
@@ -556,7 +724,9 @@ func (a *App) ListarMercados() ([]catalogo.Mercado, error) { return a.cat.Listar
 
 func (a *App) SalvarMercado(m catalogo.Mercado) (int64, error) { return a.cat.SalvarMercado(m) }
 
-func (a *App) ListarProdutos(busca string) ([]catalogo.Produto, error) { return a.cat.ListarProdutos(busca) }
+func (a *App) ListarProdutos(busca string) ([]catalogo.Produto, error) {
+	return a.cat.ListarProdutos(busca)
+}
 
 func (a *App) SalvarProduto(p catalogo.Produto) (int64, error) { return a.cat.SalvarProduto(p) }
 

@@ -83,6 +83,7 @@ async function tratarImportacao(r) {
     await recarregarBase();
     abrirEditor(r.compra, r.aviso_ia);
     toast('Nota importada! Revise os itens e confirme.', 'info');
+    if (r.aviso) toast(r.aviso, 'info', 9000); // ex.: nota sem data de emissão
   } else if (r.precisa_manual) {
     estado.falhaQR = r;
     document.getElementById('falha-qr-msg').textContent = r.aviso;
@@ -132,8 +133,11 @@ async function importarHTMLColado() {
     fecharModal('modal-html');
     if (r.compra) {
       await recarregarBase();
-      abrirEditor(r.compra);
+      abrirEditor(r.compra, r.aviso_ia);
       toast('Itens extraídos do HTML! Revise e confirme.', 'info');
+      if (r.aviso) toast(r.aviso, 'info', 9000);
+    } else if (r.aviso) {
+      toast(r.aviso, 'info', 8000);
     }
   } catch (e) {
     toast(String(e), 'erro', 8000);
@@ -260,12 +264,16 @@ function mudarItem(idx, campo, valor) {
   if (campo === 'nome_bruto' || campo === 'unidade') {
     it[campo] = valor;
   } else if (campo === 'quantidade') {
-    it.quantidade = parseFloat(valor.replace(',', '.')) || 0;
-    it.total_centavos = Math.round(it.preco_unitario_centavos * it.quantidade);
-    sincronizarLinha(idx);
+    it.quantidade = numeroDecimal(valor);
+    // Sem preço unitário, o total digitado é o dado real: não zera (o Go deriva o preço).
+    if (it.preco_unitario_centavos > 0) {
+      it.total_centavos = Math.round(it.preco_unitario_centavos * it.quantidade);
+      sincronizarLinha(idx);
+    }
   } else if (campo === 'preco') {
     it.preco_unitario_centavos = reaisParaCentavos(valor);
-    it.total_centavos = Math.round(it.preco_unitario_centavos * (it.quantidade || 1));
+    // Mesma regra do prepararItem no Go: total = preço × quantidade REAL (0 é respeitado).
+    it.total_centavos = Math.round(it.preco_unitario_centavos * it.quantidade);
     sincronizarLinha(idx);
   } else if (campo === 'total') {
     it.total_centavos = reaisParaCentavos(valor);

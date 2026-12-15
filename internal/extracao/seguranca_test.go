@@ -44,15 +44,15 @@ func TestRedirectNaoRepassaChave(t *testing.T) {
 
 func TestValidarBaseURL(t *testing.T) {
 	casos := []struct {
-		url  string
-		ok   bool
+		url string
+		ok  bool
 	}{
 		{"", true},
 		{"https://api.deepseek.com", true},
 		{"https://dashscope-intl.aliyuncs.com/compatible-mode/v1", true},
 		{"http://localhost:8080/v1", true},
 		{"http://127.0.0.1:11434/v1", true},
-		{"http://api.deepseek.com", false},        // chave em texto puro na rede
+		{"http://api.deepseek.com", false}, // chave em texto puro na rede
 		{"http://evil.example.com", false},
 		{"https://", false},
 		{"nota-url", false},

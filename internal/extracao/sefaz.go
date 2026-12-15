@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,11 +20,15 @@ import (
 // Nesse caso o app oferece abrir no navegador (humano passa o desafio) e colar o HTML, ou manual.
 var ErrDesafio = errors.New("a SEFAZ exige desafio anti-bot (Cloudflare/captcha)")
 
-// NormalizarChave limpa separadores da chave de acesso impressa e valida os 44 dígitos.
+// NormalizarChave limpa separadores da chave de acesso impressa e valida os 44 dígitos
+// e o dígito verificador (pega dígito trocado na digitação antes de consultar a SEFAZ).
 func NormalizarChave(s string) (string, error) {
 	d := reNaoDigito.ReplaceAllString(s, "")
 	if len(d) != 44 {
 		return "", fmt.Errorf("a chave de acesso tem 44 dígitos; vieram %d", len(d))
+	}
+	if !ChaveValida(d) {
+		return "", fmt.Errorf("a chave de acesso não confere (dígito verificador inválido) — confira os 44 dígitos")
 	}
 	return d, nil
 }
@@ -33,14 +39,63 @@ func URLConsultaMG(chave string) string {
 	return "https://portalsped.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml?p=" + chave
 }
 
+// userAgentConsulta identifica o app para o portal (o UA padrão do Go é mais bloqueado).
+const userAgentConsulta = "GestorDeMercado/1.0"
+
+// maxRedirectsConsulta: o host antigo de MG redireciona uma vez; 5 dá folga sem loop.
+const maxRedirectsConsulta = 5
+
+// URLConsultaPermitida diz se a URL (vinda de um QR, ou seja, de terceiros) pode ser
+// buscada: só http/https, sem usuário:senha e host terminando em .gov.br. Os portais da
+// SEFAZ são todos .gov.br (vários estados ainda em http); sem essa trava um QR forjado
+// faria o app requisitar localhost, o roteador da LAN ou qualquer site.
+func URLConsultaPermitida(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.User != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	// Só caracteres de nome DNS: barra/arroba/escapes no host não podem enganar o sufixo.
+	for _, c := range h {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return strings.HasSuffix(h, ".gov.br")
+}
+
+// redirectConsulta aplica a mesma trava a cada salto: um portal .gov.br comprometido ou
+// mal configurado não pode nos mandar para a rede local.
+func redirectConsulta(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirectsConsulta {
+		return fmt.Errorf("a SEFAZ redirecionou %d vezes; consulta interrompida", len(via))
+	}
+	if !URLConsultaPermitida(req.URL.String()) {
+		return fmt.Errorf("a SEFAZ redirecionou para um endereço fora de .gov.br (%s); consulta interrompida", req.URL.Hostname())
+	}
+	return nil
+}
+
 // Consultar busca a consulta NFC-e na URL que veio no QR. Sem credenciais nenhuma;
 // só dados públicos da nota. O HTML bruto volta junto para auditoria/reprocessamento.
-func Consultar(ctx context.Context, url string) (Resultado, string, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+func Consultar(ctx context.Context, endereco string) (Resultado, string, error) {
+	if !URLConsultaPermitida(endereco) {
+		host := endereco
+		if u, err := url.Parse(strings.TrimSpace(endereco)); err == nil && u.Host != "" {
+			host = u.Host
+		}
+		return Resultado{}, "", fmt.Errorf("a URL do QR não é de um portal da SEFAZ (%s); por segurança o app só consulta endereços .gov.br", host)
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", endereco, nil)
 	if err != nil {
 		return Resultado{}, "", err
 	}
-	resp, err := (&http.Client{Timeout: 45 * time.Second}).Do(req)
+	req.Header.Set("User-Agent", userAgentConsulta)
+	cliente := &http.Client{Timeout: 45 * time.Second, CheckRedirect: redirectConsulta}
+	resp, err := cliente.Do(req)
 	if err != nil {
 		return Resultado{}, "", fmt.Errorf("não consegui falar com a SEFAZ: %w", err)
 	}
@@ -52,7 +107,7 @@ func Consultar(ctx context.Context, url string) (Resultado, string, error) {
 	if resp.StatusCode != 200 {
 		return Resultado{}, string(bruto), fmt.Errorf("a SEFAZ respondeu %d", resp.StatusCode)
 	}
-	res, err := ParsearHTML(string(bruto), url)
+	res, err := ParsearHTML(string(bruto), endereco)
 	return res, string(bruto), err
 }
 
@@ -62,6 +117,15 @@ var (
 	reCNPJ     = regexp.MustCompile(`(?i)CNPJ:\s*([\d./-]+)`)
 	reEAN      = regexp.MustCompile(`(?i)c[óo]digo:?\s*(\d{8,14})\b`)
 	reValor    = regexp.MustCompile(`(?i)(?:valor total|total da nota|total \(r\$?\)|valor pago)[^0-9]{0,25}([\d.,]+)`)
+
+	// Compiladas uma vez: dentro de Each/FilterFunction seriam recompiladas por célula.
+	reFormaPag      = regexp.MustCompile(`^\d{2} - `)
+	reQtde          = regexp.MustCompile(`(?i)qtde?\.?:\s*([\d.,]+)`)
+	reUNSpan        = regexp.MustCompile(`(?i)^UN:\s*([A-Za-z]+)$`)
+	reVlUnit        = regexp.MustCompile(`(?i)vl\.?\s*unit\.?:\s*([\d.,]+)`)
+	reQtdeTotal     = regexp.MustCompile(`(?i)^Qtde total de [íi]tens:\s*([\d.,]+)$`)
+	reValorTotalLin = regexp.MustCompile(`(?i)^Valor total R\$:\s*R\$\s*([\d.,]+)$`)
+	reQtdDecimal    = regexp.MustCompile(`^\d+\.\d{1,3}$`)
 )
 
 // ParsearHTML extrai os itens da página de consulta da NFC-e. Cobre o layout de spans
@@ -76,7 +140,7 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 		return Resultado{}, err
 	}
 	var r Resultado
-	if m := re44.FindString(html); m != "" {
+	if m := chaveNoTexto(html); m != "" {
 		r.ChaveAcesso = m
 	} else if p, err := ParsearPayload(origemURL); err == nil {
 		r.ChaveAcesso = p.Chave
@@ -107,7 +171,7 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 	}
 	// Forma de pagamento: "04 - Cartão de Débito" etc.
 	doc.Find("div").FilterFunction(func(_ int, s *goquery.Selection) bool {
-		return regexp.MustCompile(`^\d{2} - `).MatchString(strings.TrimSpace(s.Text()))
+		return reFormaPag.MatchString(strings.TrimSpace(s.Text()))
 	}).First().Each(func(_ int, s *goquery.Selection) {
 		t := strings.ToLower(s.Text())
 		switch {
@@ -151,16 +215,17 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 		if m := reEAN.FindStringSubmatch(texto); m != nil {
 			it.EAN = m[1]
 		}
-		if m := regexp.MustCompile(`(?i)qtde?\.?:\s*([\d.,]+)`).FindStringSubmatch(texto); m != nil {
+		if m := reQtde.FindStringSubmatch(texto); m != nil {
 			it.Quantidade = numeroBR(m[1])
 		}
 		// A unidade vem no próprio span: no texto concatenado ela grudaria no span seguinte.
 		tr.Find("span").Each(func(_ int, sp *goquery.Selection) {
-			if m := regexp.MustCompile(`(?i)^UN:\s*([A-Za-z]+)$`).FindStringSubmatch(strings.TrimSpace(sp.Text())); m != nil {
-				it.Unidade = strings.ToLower(m[1])
+			// Texto cru: sanitizar normaliza (KG→kg, LT→L, UN→un).
+			if m := reUNSpan.FindStringSubmatch(strings.TrimSpace(sp.Text())); m != nil {
+				it.Unidade = m[1]
 			}
 		})
-		if m := regexp.MustCompile(`(?i)vl\.?\s*unit\.?:\s*([\d.,]+)`).FindStringSubmatch(texto); m != nil {
+		if m := reVlUnit.FindStringSubmatch(texto); m != nil {
 			it.PrecoUnitarioCentavos = centavosBR(m[1])
 		}
 		if v := strings.TrimSpace(tr.Find(".valor").First().Text()); v != "" {
@@ -189,17 +254,20 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 			}
 			celulas.Each(func(i int, c *goquery.Selection) {
 				t := strings.TrimSpace(c.Text())
-				switch {
-				case regexp.MustCompile(`(?i)^Qtde total de [íi]tens:\s*([\d.,]+)$`).MatchString(t):
-					m := regexp.MustCompile(`(?i)^Qtde total de [íi]tens:\s*([\d.,]+)$`).FindStringSubmatch(t)
+				// Um FindStringSubmatch por regex (sem MatchString antes): metade do trabalho.
+				if m := reQtdeTotal.FindStringSubmatch(t); m != nil {
 					it.Quantidade = numeroQtdPortal(m[1])
-				case regexp.MustCompile(`(?i)^UN:\s*([A-Za-z]+)$`).MatchString(t):
-					m := regexp.MustCompile(`(?i)^UN:\s*([A-Za-z]+)$`).FindStringSubmatch(t)
-					it.Unidade = strings.ToLower(m[1])
-				case regexp.MustCompile(`(?i)^Valor total R\$:\s*R\$\s*([\d.,]+)$`).MatchString(t):
-					m := regexp.MustCompile(`(?i)^Valor total R\$:\s*R\$\s*([\d.,]+)$`).FindStringSubmatch(t)
+					return
+				}
+				if m := reUNSpan.FindStringSubmatch(t); m != nil {
+					it.Unidade = m[1] // sanitizar normaliza
+					return
+				}
+				if m := reValorTotalLin.FindStringSubmatch(t); m != nil {
 					it.TotalCentavos = centavosBR(m[1])
-				case i == 0 && t != "":
+					return
+				}
+				if i == 0 && t != "" {
 					it.Nome = strings.TrimSpace(strings.Split(t, "(Código:")[0])
 					// Código interno do portal (7 díg.) não é EAN; só 8–14 díg. contam.
 					if m := reEAN.FindStringSubmatch(t); m != nil {
@@ -219,25 +287,34 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 			if len(r.Itens) > 0 {
 				return
 			}
-			cols := map[int]string{}
-			tab.Find("tr").First().Find("th, td").Each(func(i int, c *goquery.Selection) {
-				cols[i] = strings.ToLower(strings.TrimSpace(c.Text()))
+			// Slice em ordem de coluna (não map): com dois cabeçalhos candidatos à mesma
+			// chave, vence sempre o PRIMEIRO — iterar map daria resultado aleatório.
+			var cols []string
+			tab.Find("tr").First().Find("th, td").Each(func(_ int, c *goquery.Selection) {
+				cols = append(cols, strings.ToLower(strings.TrimSpace(c.Text())))
 			})
 			idx := map[string]int{}
 			for i, h := range cols {
+				var chave string
 				switch {
+				// Código antes de descrição: "Código do produto" é EAN, não o nome.
+				case strings.Contains(h, "ean") || strings.Contains(h, "cód") || strings.Contains(h, "cod"):
+					chave = "ean"
 				case strings.Contains(h, "descri") || strings.Contains(h, "produto"):
-					idx["nome"] = i
+					chave = "nome"
 				case strings.Contains(h, "qtd") || strings.Contains(h, "quant"):
-					idx["qtd"] = i
-				case strings.Contains(h, "ean") || strings.Contains(h, "código") || strings.Contains(h, "codigo"):
-					idx["ean"] = i
+					chave = "qtd"
 				case strings.Contains(h, "unit"):
-					idx["unit"] = i
+					chave = "unit"
 				case strings.Contains(h, "un"):
-					idx["un"] = i
+					chave = "un"
 				case strings.Contains(h, "total") || strings.Contains(h, "valor"):
-					idx["total"] = i
+					chave = "total"
+				default:
+					continue
+				}
+				if _, ja := idx[chave]; !ja {
+					idx[chave] = i
 				}
 			}
 			if _, ok := idx["nome"]; !ok {
@@ -267,7 +344,7 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 					it.Quantidade = numeroBR(v)
 				}
 				if v := txt("un"); v != "" {
-					it.Unidade = strings.ToLower(v)
+					it.Unidade = v // sanitizar normaliza
 				}
 				if v := txt("unit"); v != "" {
 					it.PrecoUnitarioCentavos = centavosBR(v)
@@ -306,15 +383,17 @@ func numeroBR(s string) float64 {
 	return v
 }
 
+// centavosBR arredonda ao centavo mais próximo; math.Round (e não +0,5) acerta também
+// valores negativos (descontos).
 func centavosBR(s string) int64 {
-	return int64(numeroBR(s)*100 + 0.5)
+	return int64(math.Round(numeroBR(s) * 100))
 }
 
 // numeroQtdPortal lê quantidades do portal: ponto com até 3 casas é decimal (1.000 = 1;
 // 2.035 = 2,035), diferente dos preços em formato BR (1.234,56).
 func numeroQtdPortal(s string) float64 {
 	s = strings.TrimSpace(s)
-	if !strings.Contains(s, ",") && regexp.MustCompile(`^\d+\.\d{1,3}$`).MatchString(s) {
+	if !strings.Contains(s, ",") && reQtdDecimal.MatchString(s) {
 		v, _ := strconv.ParseFloat(s, 64)
 		return v
 	}

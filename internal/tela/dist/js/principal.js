@@ -31,11 +31,19 @@ async function carregarDashboard() {
       </div>`).join('');
   }
 
+  // Invariante do backend: Σ barras − descontos = total pago. As barras são valores de
+  // item (bruto); "Não detalhado" cobre notas cujos itens somam menos que o pago.
   const descontoMes = document.getElementById('dash-desconto');
-  descontoMes.textContent = r.desconto_centavos > 0
-    ? `Descontos no mês: ${fmtBRL(r.desconto_centavos)} — as barras mostram os valores dos itens; o total pago foi ${fmtBRL(r.total_centavos)}.`
-    : '';
-  descontoMes.style.display = r.desconto_centavos > 0 ? '' : 'none';
+  const naoDetalhado = cats.find(c => c.nome === 'Não detalhado' && !c.categoria_id);
+  const notas = [];
+  if (r.desconto_centavos > 0) {
+    notas.push(`Descontos no mês: ${fmtBRL(r.desconto_centavos)}. As barras somam os valores dos itens; descontadas, dão o total pago de ${fmtBRL(r.total_centavos)}.`);
+  }
+  if (naoDetalhado) {
+    notas.push(`"Não detalhado" é a parte do valor pago em notas cujos itens somam menos que o total (itens faltando).`);
+  }
+  descontoMes.textContent = notas.join(' ');
+  descontoMes.style.display = notas.length ? '' : 'none';
 
   const ultimas = r.ultimas || [];
   document.getElementById('dash-ultimas').innerHTML = ultimas.length ? `

@@ -9,8 +9,10 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 
 	"gestor/internal/catalogo"
+	"gestor/internal/unidades"
 )
 
 type Item struct {
@@ -26,25 +28,25 @@ type Item struct {
 	CategoriaID           int64   `json:"categoria_id"`
 	CategoriaNome         string  `json:"categoria_nome"`
 	Cor                   string  `json:"cor"`
-	SugestaoIA            bool    `json:"sugestao_ia"` // sugestão não confirmada pelo usuário
+	SugestaoIA            bool    `json:"sugestao_ia"`       // sugestão não confirmada pelo usuário
 	NovoProdutoNome       string  `json:"novo_produto_nome"` // nome canônico proposto pela IA; criado ao confirmar
 }
 
 type Compra struct {
-	ID                int64  `json:"id"`
-	MercadoID         int64  `json:"mercado_id"`
-	MercadoNome       string `json:"mercado_nome"`
-	Data              string `json:"data"` // ISO-8601 local
-	TotalCentavos     int64  `json:"total_centavos"`
-	DescontoCentavos  int64  `json:"desconto_centavos"`
-	FormaPagamento    string `json:"forma_pagamento"`
-	ChaveAcesso       string `json:"chave_acesso"`
-	Origem            string `json:"origem"` // qrcode | llm | manual
-	Status            string `json:"status"` // review | confirmed
-	CaminhoImagem     string `json:"caminho_imagem"`
-	ExtracaoBruta     string `json:"extracao_bruta"` // JSON/HTML bruto p/ auditoria e reprocessamento
-	Observacoes       string `json:"observacoes"`
-	Itens             []Item `json:"itens"`
+	ID               int64  `json:"id"`
+	MercadoID        int64  `json:"mercado_id"`
+	MercadoNome      string `json:"mercado_nome"`
+	Data             string `json:"data"` // ISO-8601 local
+	TotalCentavos    int64  `json:"total_centavos"`
+	DescontoCentavos int64  `json:"desconto_centavos"`
+	FormaPagamento   string `json:"forma_pagamento"`
+	ChaveAcesso      string `json:"chave_acesso"`
+	Origem           string `json:"origem"` // qrcode | llm | manual
+	Status           string `json:"status"` // review | confirmed
+	CaminhoImagem    string `json:"caminho_imagem"`
+	ExtracaoBruta    string `json:"extracao_bruta"` // JSON/HTML bruto p/ auditoria e reprocessamento
+	Observacoes      string `json:"observacoes"`
+	Itens            []Item `json:"itens"`
 }
 
 type Resumo struct {
@@ -82,6 +84,11 @@ func (s *Servico) validar(c *Compra) error {
 			return fmt.Errorf("item %q: quantidade, preço e total não podem ser negativos", i.NomeBruto)
 		}
 	}
+	chave, err := normalizarChave(c.ChaveAcesso)
+	if err != nil {
+		return err
+	}
+	c.ChaveAcesso = chave
 	if c.Origem == "" {
 		c.Origem = "manual"
 	}
@@ -89,6 +96,33 @@ func (s *Servico) validar(c *Compra) error {
 		c.Status = "review"
 	}
 	return nil
+}
+
+// normalizarChave aceita a chave como impressa na nota (grupos separados por espaço ou
+// ponto) e exige os 44 dígitos: chave malformada gravada não deduplica nada. Vazia = sem
+// chave. Não usa o pacote extracao de propósito: compras não depende da importação.
+func normalizarChave(s string) (string, error) {
+	d := strings.Map(func(r rune) rune {
+		if r == '.' || r == '-' || unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, s)
+	if d == "" {
+		return "", nil
+	}
+	if len(d) != 44 || strings.IndexFunc(d, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return "", fmt.Errorf("a chave de acesso precisa ter 44 dígitos")
+	}
+	return d, nil
+}
+
+// erroChave troca a violação de UNIQUE da chave pela mensagem que o usuário entende.
+func erroChave(err error) error {
+	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed: purchases.access_key") {
+		return fmt.Errorf("esta chave de acesso já pertence a outra compra")
+	}
+	return err
 }
 
 func totalDosItens(itens []Item) int64 {
@@ -101,9 +135,8 @@ func totalDosItens(itens []Item) int64 {
 
 func prepararItem(i Item) Item {
 	i.NomeBruto = strings.TrimSpace(i.NomeBruto)
-	if i.Unidade == "" {
-		i.Unidade = "un"
-	}
+	// Unidade canônica: "KG"/"Kg"/"kg" viram a mesma base no histórico de preços.
+	i.Unidade = unidades.Normalizar(i.Unidade)
 	// Quantidade 0 é respeitada (linha sem valor): coagir para 1 cobraria preço cheio
 	// por um campo apagado. A extração já traz default 1 via sanitizar.
 	if i.TotalCentavos == 0 && i.PrecoUnitarioCentavos > 0 {
@@ -115,21 +148,19 @@ func prepararItem(i Item) Item {
 	return i
 }
 
-// Criar grava uma compra (rascunho de extração ou entrada manual).
-func (s *Servico) Criar(c Compra) (int64, error) {
-	if err := s.validar(&c); err != nil {
-		return 0, err
-	}
+// prepararTotais normaliza os itens e fecha total e desconto da compra; é a regra única de
+// Criar e Confirmar. Manual não tem total de nota independente: o total segue os itens.
+// Importada preserva o valor pago e a diferença positiva vira desconto (itens intactos).
+// Total 0 (desconhecido) vira a soma dos itens.
+func prepararTotais(c *Compra) error {
 	// Prepara antes de somar: o total do item pode nascer do preço unitário.
 	for i := range c.Itens {
 		c.Itens[i] = prepararItem(c.Itens[i])
 		if c.Itens[i].NomeBruto == "" {
-			return 0, fmt.Errorf("todo item precisa de um nome")
+			return fmt.Errorf("todo item precisa de um nome")
 		}
 	}
 	soma := totalDosItens(c.Itens)
-	// Manual não tem total de nota independente: o total segue os itens. Importada
-	// preserva o valor pago; a diferença positiva vira desconto (itens intactos).
 	if c.Origem == "manual" || c.TotalCentavos == 0 {
 		c.TotalCentavos = soma
 	}
@@ -138,24 +169,40 @@ func (s *Servico) Criar(c Compra) (int64, error) {
 	} else {
 		c.DescontoCentavos = 0
 	}
-	// Resolve produtos ANTES da tx: com MaxOpenConns(1), consultar o catálogo dentro da tx trava.
+	return nil
+}
+
+// anulaveis devolve mercado e chave como NULL quando ausentes (chave vazia repetida
+// violaria o UNIQUE; mercado 0 violaria a FK).
+func anulaveis(c Compra) (mercado, chave any) {
+	if c.MercadoID > 0 {
+		mercado = c.MercadoID
+	}
+	if c.ChaveAcesso != "" {
+		chave = c.ChaveAcesso
+	}
+	return mercado, chave
+}
+
+// Criar grava uma compra (rascunho de extração ou entrada manual).
+func (s *Servico) Criar(c Compra) (int64, error) {
+	if err := s.validar(&c); err != nil {
+		return 0, err
+	}
+	if err := prepararTotais(&c); err != nil {
+		return 0, err
+	}
+	// Resolve pelo alias ANTES da tx: com MaxOpenConns(1), consultar o catálogo pelo *sql.DB
+	// dentro da tx trava. O casamento por EAN é de quem monta a compra (tem o EAN real).
 	for i := range c.Itens {
 		it := &c.Itens[i]
 		if it.ProdutoID == 0 {
-			if pid, _ := s.Cat.ProdutoPorEAN(it.NomeBruto); pid > 0 {
-				it.ProdutoID = pid
-			} else if pid, _ := s.Cat.ProdutoPorAlias(it.NomeBruto); pid > 0 {
+			if pid, _ := s.Cat.ProdutoPorAlias(it.NomeBruto); pid > 0 {
 				it.ProdutoID = pid
 			}
 		}
 	}
-	var mercado, chave any
-	if c.MercadoID > 0 {
-		mercado = c.MercadoID
-	}
-	if strings.TrimSpace(c.ChaveAcesso) != "" {
-		chave = strings.TrimSpace(c.ChaveAcesso)
-	}
+	mercado, chave := anulaveis(c)
 	tx, err := s.C.Begin()
 	if err != nil {
 		return 0, err
@@ -167,7 +214,7 @@ func (s *Servico) Criar(c Compra) (int64, error) {
 		mercado, c.Data, c.TotalCentavos, c.DescontoCentavos, c.FormaPagamento, chave, c.Origem, c.Status,
 		c.CaminhoImagem, c.ExtracaoBruta, c.Observacoes)
 	if err != nil {
-		return 0, err
+		return 0, erroChave(err)
 	}
 	id, err := r.LastInsertId()
 	if err != nil {
@@ -263,40 +310,41 @@ func (s *Servico) Listar(mes string) ([]Resumo, error) {
 	return lista, rows.Err()
 }
 
-// Confirmar salva a revisão e marca como confirmada, aprendendo os aliases dos itens
-// que o usuário ligou a produtos.
+// Confirmar salva a revisão e marca como confirmada, criando os produtos propostos pela IA
+// e aprendendo os aliases dos itens ligados a produtos. Tudo numa tx só: qualquer falha
+// desfaz tudo — nada de produto órfão, alias aprendido pela metade ou compra "confirmada"
+// que devolveu erro.
 func (s *Servico) Confirmar(c Compra) error {
 	if err := s.validar(&c); err != nil {
 		return err
 	}
-	// Prepara antes de somar: o total do item pode nascer do preço unitário.
-	for i := range c.Itens {
-		c.Itens[i] = prepararItem(c.Itens[i])
-		if c.Itens[i].NomeBruto == "" {
-			return fmt.Errorf("todo item precisa de um nome")
+	tx, err := s.C.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Dentro da tx, só tx: o *sql.DB (s.C, s.Cat) esperaria a conexão única e travaria.
+	// A origem vem do banco, não do cliente: a tela pode omiti-la, e "manual" zeraria
+	// silenciosamente o desconto de uma nota importada. O total do cliente vale (a
+	// revisão e o ReprocessarNota o corrigem legitimamente).
+	if err := tx.QueryRow("SELECT source FROM purchases WHERE id=?", c.ID).Scan(&c.Origem); err != nil {
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("compra não encontrada (foi excluída?)")
 		}
+		return err
 	}
-	soma := totalDosItens(c.Itens)
-	// Manual não tem total de nota independente: o total segue os itens. Importada
-	// preserva o valor pago; a diferença positiva vira desconto (itens intactos).
-	if c.Origem == "manual" || c.TotalCentavos == 0 {
-		c.TotalCentavos = soma
+	if err := prepararTotais(&c); err != nil {
+		return err
 	}
-	if c.Origem != "manual" && soma > c.TotalCentavos {
-		c.DescontoCentavos = soma - c.TotalCentavos
-	} else {
-		c.DescontoCentavos = 0
-	}
-	// Produtos sugeridos pela IA nascem AQUI, na confirmação (aprovação humana), antes da tx:
-	// o catálogo usa a mesma conexão única e travaria dentro dela. Quase-duplicatas de nome
-	// exato já existente viram vínculo, não produto novo.
+	// Produtos sugeridos pela IA nascem AQUI, na confirmação (aprovação humana). Nome
+	// exato já existente vira vínculo, não produto novo.
 	criados := map[string]int64{}
 	for i := range c.Itens {
 		it := &c.Itens[i]
-		if it.ProdutoID != 0 || strings.TrimSpace(it.NovoProdutoNome) == "" {
+		nome := strings.TrimSpace(it.NovoProdutoNome)
+		if it.ProdutoID != 0 || nome == "" {
 			continue
 		}
-		nome := strings.TrimSpace(it.NovoProdutoNome)
 		if id, ok := criados[nome]; ok {
 			it.ProdutoID = id
 			continue
@@ -305,29 +353,18 @@ func (s *Servico) Confirmar(c Compra) error {
 		if it.Unidade == "kg" || it.Unidade == "L" {
 			un = it.Unidade
 		}
-		id, err := s.Cat.ProdutoPorNomeOuCriar(nome, it.CategoriaID, un)
+		id, err := catalogo.ProdutoPorNomeOuCriarCom(tx, nome, it.CategoriaID, un)
 		if err != nil {
 			return err
 		}
 		it.ProdutoID, criados[nome] = id, id
 	}
-	tx, err := s.C.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	var mercado, chave any
-	if c.MercadoID > 0 {
-		mercado = c.MercadoID
-	}
-	if strings.TrimSpace(c.ChaveAcesso) != "" {
-		chave = strings.TrimSpace(c.ChaveAcesso)
-	}
+	mercado, chave := anulaveis(c)
 	_, err = tx.Exec(`UPDATE purchases SET store_id=?, purchased_at=?, total_cents=?, discount_cents=?,
 		payment_method=?, access_key=?, notes=?, status='confirmed' WHERE id=?`,
 		mercado, c.Data, c.TotalCentavos, c.DescontoCentavos, c.FormaPagamento, chave, c.Observacoes, c.ID)
 	if err != nil {
-		return err
+		return erroChave(err)
 	}
 	if _, err := tx.Exec("DELETE FROM items WHERE purchase_id=?", c.ID); err != nil {
 		return err
@@ -348,18 +385,15 @@ func (s *Servico) Confirmar(c Compra) error {
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	// Aprendizado fora da tx: cada correção vira alias para as próximas notas.
+	// Aprendizado: cada correção vira alias para as próximas notas.
 	for _, i := range c.Itens {
 		if i.ProdutoID > 0 {
-			if err := s.Cat.AprenderAlias(i.ProdutoID, i.NomeBruto, "manual"); err != nil {
+			if err := catalogo.AprenderAliasCom(tx, i.ProdutoID, i.NomeBruto, "manual"); err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *Servico) Excluir(id int64) error {
@@ -379,6 +413,10 @@ func (s *Servico) Excluir(id int64) error {
 }
 
 func (s *Servico) ChaveJaExiste(chave string) (bool, error) {
+	// Mesma normalização da gravação: "3126 1200 …" acha a chave salva só com dígitos.
+	if k, err := normalizarChave(chave); err == nil {
+		chave = k
+	}
 	chave = strings.TrimSpace(chave)
 	if chave == "" {
 		return false, nil

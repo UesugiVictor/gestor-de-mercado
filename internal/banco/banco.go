@@ -29,6 +29,9 @@ func Abrir(caminho string) (*DB, error) {
 	if err := os.MkdirAll(filepath.Dir(caminho), 0700); err != nil {
 		return nil, err
 	}
+	// MkdirAll não corrige a permissão de uma pasta que já existia. Best-effort: a pasta
+	// pode ser escolhida pelo usuário e não ser dele.
+	_ = os.Chmod(filepath.Dir(caminho), 0700)
 	c, err := sql.Open("sqlite", caminho)
 	if err != nil {
 		return nil, err
@@ -45,11 +48,8 @@ func Abrir(caminho string) (*DB, error) {
 			return nil, fmt.Errorf("%s: %w", pragma, err)
 		}
 	}
-	d := &DB{Path: caminho, C: c}
-	if err := d.migrar(); err != nil {
-		c.Close()
-		return nil, err
-	}
+	// Integridade antes de migrar: migration (e o backup que a precede) sobre um banco
+	// corrompido espalharia o estrago; melhor parar e pedir a restauração.
 	var integridade string
 	if err := c.QueryRow("PRAGMA quick_check").Scan(&integridade); err != nil {
 		c.Close()
@@ -58,6 +58,11 @@ func Abrir(caminho string) (*DB, error) {
 	if integridade != "ok" {
 		c.Close()
 		return nil, fmt.Errorf("banco corrompido (quick_check: %s); restaure uma cópia de backups/", integridade)
+	}
+	d := &DB{Path: caminho, C: c}
+	if err := d.migrar(); err != nil {
+		c.Close()
+		return nil, err
 	}
 	// Best-effort: falha de backup não pode trancar o app.
 	_ = d.backupPeriodico()
@@ -145,24 +150,42 @@ func (d *DB) migrar() error {
 	return tx.Commit()
 }
 
-func (d *DB) backupAntesDeMigrar() error {
+// pastaDeBackups cria (ou corrige) a pasta de backups com 0700: as cópias têm as compras
+// do usuário, e MkdirAll não muda a permissão de uma pasta que já existia.
+func (d *DB) pastaDeBackups() (string, error) {
 	pasta := filepath.Join(filepath.Dir(d.Path), "backups")
 	if err := os.MkdirAll(pasta, 0700); err != nil {
-		return err
+		return "", err
 	}
-	destino := filepath.Join(pasta, fmt.Sprintf("antes-de-migrar-%s.db", time.Now().Format("2006-01-02-150405")))
-	// VACUUM INTO gera uma cópia consistente mesmo com WAL ativo.
+	if err := os.Chmod(pasta, 0700); err != nil {
+		return "", err
+	}
+	return pasta, nil
+}
+
+// copiaPrivada grava uma cópia consistente (VACUUM INTO, seguro com WAL ativo) legível só
+// pelo dono: VACUUM INTO cria o arquivo com a umask (em geral 0644).
+func (d *DB) copiaPrivada(destino string) error {
 	if _, err := d.C.Exec("VACUUM INTO ?", destino); err != nil {
 		return err
 	}
-	return nil
+	return os.Chmod(destino, 0600)
+}
+
+func (d *DB) backupAntesDeMigrar() error {
+	pasta, err := d.pastaDeBackups()
+	if err != nil {
+		return err
+	}
+	destino := filepath.Join(pasta, fmt.Sprintf("antes-de-migrar-%s.db", time.Now().Format("2006-01-02-150405")))
+	return d.copiaPrivada(destino)
 }
 
 // backupPeriodico guarda uma cópia semanal (VACUUM INTO) e mantém as 4 mais recentes:
 // migrations não são o único risco aos dados do usuário.
 func (d *DB) backupPeriodico() error {
-	pasta := filepath.Join(filepath.Dir(d.Path), "backups")
-	if err := os.MkdirAll(pasta, 0700); err != nil {
+	pasta, err := d.pastaDeBackups()
+	if err != nil {
 		return err
 	}
 	antigos, err := filepath.Glob(filepath.Join(pasta, "periodico-*.db"))
@@ -176,7 +199,7 @@ func (d *DB) backupPeriodico() error {
 		}
 	}
 	destino := filepath.Join(pasta, fmt.Sprintf("periodico-%s.db", time.Now().Format("2006-01-02-150405")))
-	if _, err := d.C.Exec("VACUUM INTO ?", destino); err != nil {
+	if err := d.copiaPrivada(destino); err != nil {
 		return err
 	}
 	antigos = append(antigos, destino)

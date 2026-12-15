@@ -1,10 +1,14 @@
 package janelas
 
 import (
+	"context"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gestor/internal/compras"
+	"gestor/internal/config"
 	"gestor/internal/extracao"
 )
 
@@ -21,12 +25,12 @@ func novoAppTeste(t *testing.T) *App {
 
 func TestPortaoDeOrcamento(t *testing.T) {
 	app := novoAppTeste(t)
-	if !app.iaDentroDoOrcamento() {
+	if !app.iaDentroDoOrcamento(app.config()) {
 		t.Fatal("com orçamento padrão e uso zero deveria estar dentro")
 	}
 	// Estoura o orçamento do mês: 3 US$ de custo registrado vs 2 US$ de limite.
-	app.registrarUsoIA(extracao.Uso{TokensEntrada: 2_000_000, TokensSaida: 0}) // 2M × 1,5 = 3 US$
-	if app.iaDentroDoOrcamento() {
+	app.registrarUsoIA(extracao.Uso{TokensEntrada: 2_000_000, TokensSaida: 0}, "gemini") // 2M × 1,5 = 3 US$
+	if app.iaDentroDoOrcamento(app.config()) {
 		t.Fatal("orçamento estourado deveria bloquear novas chamadas")
 	}
 	u, err := app.ObterUsoIA()
@@ -114,7 +118,7 @@ func TestStatusIAVisivel(t *testing.T) {
 	}
 	// Com orçamento estourado, o motivo também aparece.
 	app.cfg.ChaveAPI = "chave-falsa"
-	app.registrarUsoIA(extracao.Uso{TokensEntrada: 2_000_000})
+	app.registrarUsoIA(extracao.Uso{TokensEntrada: 2_000_000}, "gemini")
 	status = app.sugerirClassificacao(&c)
 	if status == "" {
 		t.Fatal("status vazio com orçamento estourado")
@@ -123,12 +127,110 @@ func TestStatusIAVisivel(t *testing.T) {
 
 func TestRegistrarUsoZeroAindaContaChamada(t *testing.T) {
 	app := novoAppTeste(t)
-	app.registrarUsoIA(extracao.Uso{})
+	app.registrarUsoIA(extracao.Uso{}, "gemini")
 	u, err := app.ObterUsoIA()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if u.Chamadas != 1 {
 		t.Fatalf("chamada com usage zero não contou no orçamento: %+v", u)
+	}
+}
+
+// classificadorFalso registra os pedidos e responde com a função dada (nil = nenhuma
+// sugestão): testa o lado do app sem rede nem custo.
+type classificadorFalso struct {
+	pedidos  []extracao.PedidoClassificacao
+	responde func(extracao.PedidoClassificacao) []extracao.Sugestao
+}
+
+func (f *classificadorFalso) Classificar(_ context.Context, p extracao.PedidoClassificacao) ([]extracao.Sugestao, extracao.Uso, error) {
+	f.pedidos = append(f.pedidos, p)
+	if f.responde == nil {
+		return nil, extracao.Uso{}, nil
+	}
+	return f.responde(p), extracao.Uso{TokensEntrada: 10, TokensSaida: 10}, nil
+}
+
+func appComIAFalsa(t *testing.T, f *classificadorFalso) *App {
+	t.Helper()
+	app := novoAppTeste(t)
+	c := configValida()
+	if err := app.SalvarConfig(c); err != nil {
+		t.Fatal(err)
+	}
+	app.fabricaIA = func(config.Config) extracao.Classificador { return f }
+	return app
+}
+
+func TestSugerirClassificacaoDeduplicaNomes(t *testing.T) {
+	cats, err := novoAppTeste(t).cat.ListarCategorias()
+	if err != nil || len(cats) == 0 {
+		t.Fatalf("sem categorias semeadas: %v", err)
+	}
+	catID := cats[0].ID
+	f := &classificadorFalso{responde: func(p extracao.PedidoClassificacao) []extracao.Sugestao {
+		var r []extracao.Sugestao
+		for _, n := range p.Itens {
+			r = append(r, extracao.Sugestao{Nome: n, CategoriaID: catID})
+		}
+		return r
+	}}
+	app := appComIAFalsa(t, f)
+	c := compras.Compra{Itens: []compras.Item{
+		{NomeBruto: "LEITE  INTEGRAL 1L"},
+		{NomeBruto: "leite integral 1l"},
+		{NomeBruto: "PAO FRANCES"},
+		{NomeBruto: "PAO FRANCES"},
+	}}
+	status := app.sugerirClassificacao(&c)
+	if len(f.pedidos) != 1 {
+		t.Fatalf("esperava 1 chamada, vieram %d", len(f.pedidos))
+	}
+	if got := f.pedidos[0].Itens; len(got) != 2 {
+		t.Fatalf("nomes repetidos não foram deduplicados: %q", got)
+	}
+	for _, it := range c.Itens {
+		if it.CategoriaID != catID || !it.SugestaoIA {
+			t.Fatalf("sugestão não voltou para todas as linhas repetidas: %+v (status %q)", c.Itens, status)
+		}
+	}
+	if strings.Contains(status, "teto") {
+		t.Fatalf("status falou de teto sem estourar: %q", status)
+	}
+}
+
+func TestSugerirClassificacaoTetoDe60(t *testing.T) {
+	f := &classificadorFalso{}
+	app := appComIAFalsa(t, f)
+	var c compras.Compra
+	for i := 0; i < 65; i++ {
+		c.Itens = append(c.Itens, compras.Item{NomeBruto: fmt.Sprintf("ITEM %02d", i)})
+	}
+	// Linha repetida de um nome que ficou de fora conta como item sem sugestão também.
+	c.Itens = append(c.Itens, compras.Item{NomeBruto: "item 64"})
+	status := app.sugerirClassificacao(&c)
+	if len(f.pedidos) != 1 || len(f.pedidos[0].Itens) != 60 {
+		t.Fatalf("pedido deveria ter 60 nomes: %+v", f.pedidos)
+	}
+	if f.pedidos[0].Itens[0] != "ITEM 00" || f.pedidos[0].Itens[59] != "ITEM 59" {
+		t.Fatalf("deveria mandar os primeiros 60: %q…%q", f.pedidos[0].Itens[0], f.pedidos[0].Itens[59])
+	}
+	if !strings.Contains(status, "6 itens ficaram sem sugestão pelo teto de 60 por chamada") {
+		t.Fatalf("status não avisou o corte: %q", status)
+	}
+}
+
+func TestSugerirClassificacaoUsaRetratoDaConfig(t *testing.T) {
+	f := &classificadorFalso{}
+	app := appComIAFalsa(t, f)
+	c := configValida()
+	c.IADesligada = true
+	if err := app.SalvarConfig(c); err != nil {
+		t.Fatal(err)
+	}
+	compra := compras.Compra{Itens: []compras.Item{{NomeBruto: "X"}}}
+	if st := app.sugerirClassificacao(&compra); !strings.Contains(st, "desligada") || len(f.pedidos) != 0 {
+		t.Fatalf("IA desligada chamou o classificador: %q, %d pedidos", st, len(f.pedidos))
 	}
 }

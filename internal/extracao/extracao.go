@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"gestor/internal/unidades"
 )
 
 // naoSeguirRedirect: APIs de IA não redirecionam. Seguir um redirect poderia repassar a chave
@@ -44,20 +46,27 @@ func sanitizar(r Resultado) Resultado {
 		return -1
 	}, r.ChaveAcesso)
 	if r.Data != "" {
+		valida := false
 		for _, leiaute := range []string{"2006-01-02T15:04:05", "2006-01-02T15:04", "2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02"} {
 			if t, err := time.Parse(leiaute, strings.TrimSpace(r.Data)); err == nil {
 				r.Data = t.Format("2006-01-02T15:04")
+				valida = true
 				break
 			}
+		}
+		// Data impossível (página truncada, "31/02") faria a importação inteira falhar
+		// depois; vazia, o app usa hoje e avisa o usuário para conferir.
+		if !valida {
+			r.Data = ""
 		}
 	}
 	var soma int64
 	for i := range r.Itens {
 		it := &r.Itens[i]
 		it.Nome = strings.TrimSpace(it.Nome)
-		if it.Unidade == "" {
-			it.Unidade = "un"
-		}
+		// Unidade canônica ("KG"/"Kg" → kg, "LT" → L, vazia → un): senão o histórico
+		// de preços mistura bases para o mesmo produto.
+		it.Unidade = unidades.Normalizar(it.Unidade)
 		if it.Quantidade <= 0 {
 			it.Quantidade = 1
 		}

@@ -27,7 +27,7 @@ const fixtureTabelaCabecalho = `<html><body>
 </body></html>`
 
 func TestParsearHTMLTabResult(t *testing.T) {
-	url := "http://nfce.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml?p=31261200000000000000000000000000000000000000|2|1"
+	url := "http://nfce.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml?p=" + chaveFixture + "|2|1"
 	r, err := ParsearHTML(fixtureTabResult, url)
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +44,7 @@ func TestParsearHTMLTabResult(t *testing.T) {
 	if r.Itens[1].Quantidade != 0.35 || r.Itens[1].Unidade != "kg" || r.Itens[1].TotalCentavos != 280 {
 		t.Fatalf("item pesado errado: %+v", r.Itens[1])
 	}
-	if r.ChaveAcesso != "31261200000000000000000000000000000000000000" {
+	if r.ChaveAcesso != chaveFixture {
 		t.Fatalf("chave não veio da URL: %q", r.ChaveAcesso)
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 )
 
 // Classificação por IA (PLANO.md §5, passo 3): só texto, sem foto — barato.
@@ -253,9 +252,4 @@ func (o *OpenAI) Classificar(ctx context.Context, pedido PedidoClassificacao) ([
 // sem ele a chamada ficaria invisível no orçamento mensal.
 func estimarUso(entradaBytes, saidaBytes int) Uso {
 	return Uso{TokensEntrada: int64(entradaBytes / 4), TokensSaida: int64(saidaBytes / 4)}
-}
-
-// SanitizarNomes normaliza para casar a resposta da IA com os itens (mesma regra dos aliases).
-func SanitizarNomes(s string) string {
-	return strings.Join(strings.Fields(strings.ToUpper(s)), " ")
 }

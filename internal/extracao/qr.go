@@ -52,7 +52,6 @@ type PayloadQR struct {
 	Chave string `json:"chave"`
 }
 
-var re44 = regexp.MustCompile(`\d{44}`)
 var reParamP = regexp.MustCompile(`[?&]p=([^&]+)`)
 var reNaoDigito = regexp.MustCompile(`\D`)
 
@@ -69,11 +68,14 @@ func ParsearPayload(texto string) (PayloadQR, error) {
 			return r
 		}, texto)
 	}
-	if m := re44.FindString(texto); m != "" {
+	// Só aceita chave com DV válido: QR mal lido ou texto com outra sequência de 44
+	// dígitos não pode virar chave (ela é usada para dedup e para montar a consulta).
+	if m := chaveNoTexto(texto); m != "" {
 		p.Chave = m
 	} else if m := reParamP.FindStringSubmatch(texto); m != nil {
+		// p= com a chave quebrada por espaços: junta os dígitos e confere os 44 primeiros.
 		d := reNaoDigito.ReplaceAllString(m[1], "")
-		if len(d) >= 44 {
+		if len(d) >= 44 && ChaveValida(d[:44]) {
 			p.Chave = d[:44]
 		}
 	}

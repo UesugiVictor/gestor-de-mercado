@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+
+	"gestor/internal/unidades"
 )
 
 type Categoria struct {
@@ -33,6 +35,44 @@ type Produto struct {
 }
 
 type Servico struct{ C *sql.DB }
+
+// Executor é o que *sql.DB e *sql.Tx têm em comum. Existe por causa da conexão única
+// (MaxOpenConns(1)): com uma tx aberta, usar o *sql.DB espera a conexão que a própria tx
+// segura e trava. Quem está numa tx passa a tx; os métodos do Servico passam s.C.
+type Executor interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+var (
+	_ Executor = (*sql.DB)(nil)
+	_ Executor = (*sql.Tx)(nil)
+)
+
+// violouUnica reconhece a violação de UNIQUE de uma coluna ("tabela.coluna") para trocar a
+// mensagem crua do SQLite por uma que o usuário entenda.
+func violouUnica(err error, coluna string) bool {
+	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed: "+coluna)
+}
+
+// normalizarEAN tira separadores e valida o tamanho (EAN-8 a GTIN-14). Vazio = sem EAN.
+func normalizarEAN(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", nil
+	}
+	d := strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return r
+		}
+		return -1
+	}, s)
+	if len(d) < 8 || len(d) > 14 {
+		return "", fmt.Errorf("o EAN precisa ter de 8 a 14 dígitos (veio %q)", s)
+	}
+	return d, nil
+}
 
 // Normalizar prepara o nome cru da nota para virar alias: maiúsculas, espaços colapsados.
 func Normalizar(s string) string {
@@ -64,13 +104,19 @@ func (s *Servico) SalvarCategoria(c Categoria) (int64, error) {
 	if c.Cor == "" {
 		c.Cor = "#64748b"
 	}
+	duplicada := func(err error) error {
+		if violouUnica(err, "categories.name") {
+			return fmt.Errorf("já existe uma categoria com o nome %q", c.Nome)
+		}
+		return err
+	}
 	if c.ID > 0 {
 		_, err := s.C.Exec("UPDATE categories SET name=?, color=?, icon=? WHERE id=?", c.Nome, c.Cor, c.Icone, c.ID)
-		return c.ID, err
+		return c.ID, duplicada(err)
 	}
 	r, err := s.C.Exec("INSERT INTO categories (name, color, icon) VALUES (?,?,?)", c.Nome, c.Cor, c.Icone)
 	if err != nil {
-		return 0, err
+		return 0, duplicada(err)
 	}
 	return r.LastInsertId()
 }
@@ -211,59 +257,88 @@ func (s *Servico) ListarProdutos(busca string) ([]Produto, error) {
 	return lista, nil
 }
 
+// SalvarProduto grava o produto e, se Aliases != nil, substitui a lista de aliases. Tudo
+// numa tx: antes, uma falha no meio da troca deixava o produto sem os aliases antigos.
 func (s *Servico) SalvarProduto(p Produto) (int64, error) {
 	p.Nome = strings.TrimSpace(p.Nome)
 	if p.Nome == "" {
 		return 0, fmt.Errorf("o produto precisa de um nome")
 	}
-	if p.Unidade == "" {
-		p.Unidade = "un"
+	p.Unidade = unidades.Normalizar(p.Unidade)
+	codigo, err := normalizarEAN(p.EAN)
+	if err != nil {
+		return 0, err
 	}
 	var cat, ean any
 	if p.CategoriaID > 0 {
 		cat = p.CategoriaID
 	}
-	if strings.TrimSpace(p.EAN) != "" {
-		ean = strings.TrimSpace(p.EAN)
+	if codigo != "" {
+		ean = codigo
 	}
-	var err error
+	tx, err := s.C.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	if p.ID > 0 {
-		_, err = s.C.Exec("UPDATE products SET canonical_name=?, category_id=?, ean=?, default_unit=? WHERE id=?",
+		_, err = tx.Exec("UPDATE products SET canonical_name=?, category_id=?, ean=?, default_unit=? WHERE id=?",
 			p.Nome, cat, ean, p.Unidade, p.ID)
 	} else {
 		var r sql.Result
-		r, err = s.C.Exec("INSERT INTO products (canonical_name, category_id, ean, default_unit) VALUES (?,?,?,?)",
+		r, err = tx.Exec("INSERT INTO products (canonical_name, category_id, ean, default_unit) VALUES (?,?,?,?)",
 			p.Nome, cat, ean, p.Unidade)
 		if err == nil {
 			p.ID, err = r.LastInsertId()
 		}
 	}
-	if err != nil {
+	switch {
+	case violouUnica(err, "products.canonical_name"):
+		return 0, fmt.Errorf("já existe um produto com o nome %q", p.Nome)
+	case violouUnica(err, "products.ean"):
+		return 0, fmt.Errorf("o EAN %s já pertence a outro produto", codigo)
+	case err != nil:
 		return 0, err
 	}
 	if p.Aliases != nil {
-		if _, err := s.C.Exec("DELETE FROM product_aliases WHERE product_id=?", p.ID); err != nil {
+		if _, err := tx.Exec("DELETE FROM product_aliases WHERE product_id=?", p.ID); err != nil {
 			return 0, err
 		}
 		for _, a := range p.Aliases {
-			if err := s.AprenderAlias(p.ID, a, "manual"); err != nil {
+			if err := AprenderAliasCom(tx, p.ID, a, "manual"); err != nil {
 				return 0, err
 			}
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
 	return p.ID, nil
 }
 
+// ExcluirProduto apaga o produto que não está em nenhuma compra. A lista de compras não tem
+// ON DELETE: o vínculo vira NULL na mesma tx (o item da lista fica pelo nome), senão a FK
+// barraria a exclusão. Aliases caem por cascata.
 func (s *Servico) ExcluirProduto(id int64) error {
+	tx, err := s.C.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	var emUso int
-	if err := s.C.QueryRow("SELECT COUNT(*) FROM items WHERE product_id=?", id).Scan(&emUso); err != nil {
+	if err := tx.QueryRow("SELECT COUNT(*) FROM items WHERE product_id=?", id).Scan(&emUso); err != nil {
 		return err
 	}
 	if emUso > 0 {
 		return fmt.Errorf("este produto aparece em %d item(ns) de compra; não pode ser excluído", emUso)
 	}
-	_, err := s.C.Exec("DELETE FROM products WHERE id=?", id)
-	return err
+	if _, err := tx.Exec("UPDATE shopping_list_items SET product_id=NULL WHERE product_id=?", id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM products WHERE id=?", id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Servico) ListarAliases(produtoID int64) ([]string, error) {
@@ -288,6 +363,11 @@ func (s *Servico) ListarAliases(produtoID int64) ([]string, error) {
 // para outro produto, a correção mais recente vence (reaponta): só chega aqui ação
 // humana — revisão confirmada ou edição do catálogo.
 func (s *Servico) AprenderAlias(produtoID int64, nomeBruto, origem string) error {
+	return AprenderAliasCom(s.C, produtoID, nomeBruto, origem)
+}
+
+// AprenderAliasCom é o AprenderAlias para quem já está numa tx (ex.: confirmação da compra).
+func AprenderAliasCom(ex Executor, produtoID int64, nomeBruto, origem string) error {
 	a := Normalizar(nomeBruto)
 	if a == "" || produtoID <= 0 {
 		return nil
@@ -295,7 +375,7 @@ func (s *Servico) AprenderAlias(produtoID int64, nomeBruto, origem string) error
 	if origem == "" {
 		origem = "manual"
 	}
-	_, err := s.C.Exec(`INSERT INTO product_aliases (alias, product_id, source) VALUES (?,?,?)
+	_, err := ex.Exec(`INSERT INTO product_aliases (alias, product_id, source) VALUES (?,?,?)
 		ON CONFLICT(alias) DO UPDATE SET product_id=excluded.product_id, source=excluded.source`, a, produtoID, origem)
 	return err
 }
@@ -304,19 +384,23 @@ func (s *Servico) AprenderAlias(produtoID int64, nomeBruto, origem string) error
 // não existir. O upsert com RETURNING torna a corrida entre duas confirmações inofensiva:
 // a segunda recebe o id da primeira em vez de criar duplicata (exige o índice único de 006).
 func (s *Servico) ProdutoPorNomeOuCriar(nome string, categoriaID int64, unidade string) (int64, error) {
+	return ProdutoPorNomeOuCriarCom(s.C, nome, categoriaID, unidade)
+}
+
+// ProdutoPorNomeOuCriarCom é o ProdutoPorNomeOuCriar para quem já está numa tx: o produto
+// só existe se a tx confirmar (sem órfãos quando a confirmação da compra falha).
+func ProdutoPorNomeOuCriarCom(ex Executor, nome string, categoriaID int64, unidade string) (int64, error) {
 	nome = strings.TrimSpace(nome)
 	if nome == "" {
 		return 0, fmt.Errorf("o produto precisa de um nome")
 	}
-	if unidade == "" {
-		unidade = "un"
-	}
+	unidade = unidades.Normalizar(unidade)
 	var cat any
 	if categoriaID > 0 {
 		cat = categoriaID
 	}
 	var id int64
-	err := s.C.QueryRow(`INSERT INTO products (canonical_name, category_id, default_unit) VALUES (?,?,?)
+	err := ex.QueryRow(`INSERT INTO products (canonical_name, category_id, default_unit) VALUES (?,?,?)
 		ON CONFLICT(canonical_name) DO UPDATE SET canonical_name=excluded.canonical_name
 		RETURNING id`, nome, cat, unidade).Scan(&id)
 	return id, err

@@ -58,11 +58,20 @@ function reaisParaCentavos(texto) {
   const n = parseFloat(s);
   return Number.isFinite(n) ? Math.round(n * 100) : 0;
 }
+// numeroDecimal lê quantidade do jeito que se digita: com vírgula, ela é o decimal
+// ("1,5", "2,035"; ponto vira milhar); sem vírgula, o ponto é o decimal ("1.5", "2.035").
+// Assim "2,035" e "2.035" dão o mesmo 2,035 kg. Inválido vira 0.
+function numeroDecimal(texto) {
+  let s = String(texto ?? '').trim();
+  if (s.includes(',')) s = s.replace(/\./g, '').replace(',', '.');
+  const n = parseFloat(s);
+  return Number.isFinite(n) ? n : 0;
+}
 function centavosParaInput(centavos) {
   return (centavos / 100).toFixed(2).replace('.', ',');
 }
 
-// ----_datas ----
+// ---- Datas ----
 function fmtData(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
@@ -95,6 +104,12 @@ function toast(msg, tipo = 'ok', ms = 4200) {
   document.getElementById('toasts').appendChild(el);
   setTimeout(() => el.remove(), ms);
 }
+
+// Rede de segurança: erro do Go num handler sem try/catch (promise rejeitada) vira toast
+// em vez de sumir no console.
+window.addEventListener('unhandledrejection', e => {
+  toast(String(e.reason && e.reason.message ? e.reason.message : e.reason), 'erro', 8000);
+});
 
 // ---- Modais ----
 function abrirModal(id) { document.getElementById(id).style.display = 'flex'; }

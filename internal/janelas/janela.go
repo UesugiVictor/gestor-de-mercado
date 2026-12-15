@@ -5,6 +5,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/mac"
+	"github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"gestor/internal/tela"
 )
@@ -25,6 +26,19 @@ func Rodar(app *App) error {
 		OnShutdown:       app.shutdown,
 		Bind: []interface{}{
 			app,
+		},
+		// Instância única: duas janelas no mesmo SQLite/config.json/backups disputariam
+		// escrita (config sobrescrito, banco travado). A segunda abertura só traz a
+		// janela existente para frente.
+		SingleInstanceLock: &options.SingleInstanceLock{
+			UniqueId: "br.gestordemercado.app",
+			OnSecondInstanceLaunch: func(options.SecondInstanceData) {
+				if app.ctx == nil {
+					return // ainda no startup: a janela já vai aparecer
+				}
+				runtime.WindowUnminimise(app.ctx)
+				runtime.Show(app.ctx)
+			},
 		},
 		Mac: &mac.Options{
 			TitleBar: &mac.TitleBar{

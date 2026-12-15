@@ -52,7 +52,18 @@ function abrirModalProduto(p, nomeSugerido) {
   document.getElementById('modal-produto-titulo').textContent = p ? 'Editar produto' : 'Novo produto';
   document.getElementById('mp-nome').value = p ? p.nome : (nomeSugerido || '');
   document.getElementById('mp-categoria').innerHTML = opcoesCategorias(p ? p.categoria_id : 0);
-  document.getElementById('mp-unidade').value = p ? p.unidade : 'un';
+  // Produto com unidade fora das opções (g, ml, pt…) ganha a opção: senão o select fica
+  // vazio e salvar trocaria a unidade em silêncio por "un".
+  const selUn = document.getElementById('mp-unidade');
+  selUn.querySelectorAll('option[data-extra]').forEach(o => o.remove());
+  const un = p && p.unidade ? p.unidade : 'un';
+  if (![...selUn.options].some(o => o.value === un)) {
+    const o = document.createElement('option');
+    o.textContent = un;
+    o.dataset.extra = '1';
+    selUn.appendChild(o);
+  }
+  selUn.value = un;
   document.getElementById('mp-ean').value = p ? (p.ean || '') : '';
   document.getElementById('mp-aliases').value = p ? (p.aliases || []).join('\n') : '';
   abrirModal('modal-produto');

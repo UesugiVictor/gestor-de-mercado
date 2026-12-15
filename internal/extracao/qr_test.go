@@ -14,7 +14,7 @@ import (
 // Roundtrip de verdade: gera um QR com o encoder da gozxing, rasteriza em PNG e
 // decodifica com o mesmo caminho que o app usa na foto da nota.
 func TestDecodificarQRRoundtrip(t *testing.T) {
-	payload := "http://nfce.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml?p=31261200000000000000000000000000000000000000|2|1|1|0|0|0"
+	payload := "http://nfce.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml?p=" + chaveFixture + "|2|1|1|0|0|0"
 	matriz, err := qrcode.NewQRCodeWriter().EncodeWithoutHint(payload, gozxing.BarcodeFormat_QR_CODE, 400, 400)
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +44,7 @@ func TestDecodificarQRRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Chave != "31261200000000000000000000000000000000000000" {
+	if p.Chave != chaveFixture {
 		t.Fatalf("chave errada: %q", p.Chave)
 	}
 	if p.URL == "" {
@@ -70,10 +70,14 @@ func TestParsearPayload(t *testing.T) {
 		url   bool
 		erro  bool
 	}{
-		{"http://nfce.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml?p=31261200000000000000000000000000000000000000|2|1", "31261200000000000000000000000000000000000000", true, false},
-		{"https://portalsped.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml?p=3126 1200 0000 0000 0000 0000 0000 0000 0000 0000 0000", "31261200000000000000000000000000000000000000", true, false},
-		{"31261200000000000000000000000000000000000000", "31261200000000000000000000000000000000000000", false, false},
+		{"http://nfce.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml?p=" + chaveFixture + "|2|1", chaveFixture, true, false},
+		{"https://portalsped.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml?p=3126 1200 0000 0000 0000 0000 0000 0000 0000 0000 0004", chaveFixture, true, false},
+		{chaveFixture, chaveFixture, false, false},
 		{"texto qualquer sem qr", "", false, true},
+		// DV errado: não vira chave; sem URL, o payload não serve.
+		{"31261200000000000000000000000000000000000000", "", false, true},
+		// URL com chave de DV errado: a URL segue, a chave fica vazia.
+		{"http://nfce.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml?p=31261200000000000000000000000000000000000000|2|1", "", true, false},
 	}
 	for _, c := range casos {
 		p, err := ParsearPayload(c.texto)

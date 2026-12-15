@@ -3,6 +3,7 @@ package compras
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gestor/internal/banco"
@@ -88,6 +89,11 @@ func TestDedupPorChave(t *testing.T) {
 	ja, err := s.ChaveJaExiste(chave)
 	if err != nil || !ja {
 		t.Fatalf("dedup falhou: ja=%v err=%v", ja, err)
+	}
+	// Chave impressa (grupos com espaço) acha a mesma compra.
+	ja, err = s.ChaveJaExiste("3126 1200 0000 0000 0000 0000 0000 0000 0000 0000 0000")
+	if err != nil || !ja {
+		t.Fatalf("dedup com espaços falhou: ja=%v err=%v", ja, err)
 	}
 }
 
@@ -503,5 +509,306 @@ func TestListarMesCompletoSemLimit(t *testing.T) {
 	todas, err := s.Listar("")
 	if err != nil || len(todas) != 200 {
 		t.Fatalf("'Todas' deveria capar em 200: %d (%v)", len(todas), err)
+	}
+}
+
+func contar(t *testing.T, s *Servico, q string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := s.C.QueryRow(q, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// Falha tardia na confirmação (depois de criar produto, regravar itens e/ou aprender alias)
+// não pode deixar nada para trás: nem produto órfão, nem alias, nem status confirmado.
+func TestConfirmarAtomico(t *testing.T) {
+	casos := []struct {
+		nome  string
+		mexer func(t *testing.T, s *Servico, cat *catalogo.Servico, c *Compra)
+	}{
+		{"categoria inexistente no último item (FK)", func(t *testing.T, _ *Servico, _ *catalogo.Servico, c *Compra) {
+			c.Itens = append(c.Itens, Item{NomeBruto: "ITEM RUIM", Quantidade: 1, TotalCentavos: 50, CategoriaID: 9999})
+		}},
+		{"falha ao aprender o último alias", func(t *testing.T, s *Servico, cat *catalogo.Servico, c *Compra) {
+			if _, err := s.C.Exec(`CREATE TRIGGER falha_alias BEFORE INSERT ON product_aliases
+				WHEN NEW.alias = 'BOOM' BEGIN SELECT RAISE(ABORT, 'falha forçada'); END`); err != nil {
+				t.Fatal(err)
+			}
+			pid, err := cat.SalvarProduto(catalogo.Produto{Nome: "Existente"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Itens = append(c.Itens, Item{NomeBruto: "BOOM", Quantidade: 1, TotalCentavos: 50, ProdutoID: pid})
+		}},
+	}
+	for _, tc := range casos {
+		t.Run(tc.nome, func(t *testing.T) {
+			s, cat := montar(t)
+			id, err := s.Criar(Compra{Data: "2026-12-10T10:00", Origem: "qrcode", Itens: []Item{
+				{NomeBruto: "ITEM NOVO", Quantidade: 1, TotalCentavos: 100, CategoriaID: 3, SugestaoIA: true,
+					NovoProdutoNome: "Produto Novo"},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := s.Obter(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.mexer(t, s, cat, &c)
+			if err := s.Confirmar(c); err == nil {
+				t.Fatal("Confirmar deveria falhar")
+			}
+			if n := contar(t, s, "SELECT COUNT(*) FROM products WHERE canonical_name='Produto Novo'"); n != 0 {
+				t.Fatalf("produto órfão criado: %d", n)
+			}
+			if n := contar(t, s, "SELECT COUNT(*) FROM product_aliases"); n != 0 {
+				t.Fatalf("alias aprendido pela metade: %d", n)
+			}
+			c2, err := s.Obter(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c2.Status != "review" || len(c2.Itens) != 1 || c2.Itens[0].NovoProdutoNome != "Produto Novo" || !c2.Itens[0].SugestaoIA {
+				t.Fatalf("rascunho alterado por confirmação que falhou: status=%s itens=%+v", c2.Status, c2.Itens)
+			}
+			// A conexão única foi liberada: a confirmação corrigida passa.
+			if err := s.Confirmar(c2); err != nil {
+				t.Fatal(err)
+			}
+			if n := contar(t, s, "SELECT COUNT(*) FROM products WHERE canonical_name='Produto Novo'"); n != 1 {
+				t.Fatalf("produto não criado na confirmação válida: %d", n)
+			}
+		})
+	}
+}
+
+func TestConfirmarCompraInexistente(t *testing.T) {
+	s, _ := montar(t)
+	err := s.Confirmar(Compra{ID: 999, Data: "2026-12-10T10:00", Itens: []Item{
+		{NomeBruto: "A", Quantidade: 1, TotalCentavos: 100, NovoProdutoNome: "Produto Fantasma"},
+	}})
+	if err == nil || !strings.Contains(err.Error(), "compra não encontrada") {
+		t.Fatalf("erro = %v, esperava 'compra não encontrada'", err)
+	}
+	if n := contar(t, s, "SELECT COUNT(*) FROM products"); n != 0 {
+		t.Fatalf("produto criado para compra inexistente: %d", n)
+	}
+}
+
+// A origem é do banco: o cliente que omite (ou adultera) a origem não zera o desconto
+// de nota importada nem ganha desconto em compra manual.
+func TestConfirmarUsaOrigemDoBanco(t *testing.T) {
+	casos := []struct {
+		nome          string
+		origemBanco   string
+		origemCliente string
+		totalCliente  int64
+		total, descto int64
+	}{
+		{"importada, cliente omite origem", "qrcode", "", 1000, 1000, 200},
+		{"importada, cliente diz manual", "qrcode", "manual", 1000, 1000, 200},
+		{"importada, total re-parseado do cliente vale", "qrcode", "", 1100, 1100, 100},
+		{"manual, cliente diz qrcode", "manual", "qrcode", 1000, 1200, 0},
+	}
+	for _, tc := range casos {
+		t.Run(tc.nome, func(t *testing.T) {
+			s, _ := montar(t)
+			id, err := s.Criar(Compra{Data: "2026-12-10T10:00", Origem: tc.origemBanco, TotalCentavos: 1000,
+				Itens: []Item{
+					{NomeBruto: "A", Quantidade: 1, TotalCentavos: 700},
+					{NomeBruto: "B", Quantidade: 1, TotalCentavos: 500},
+				}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := s.Obter(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Origem, c.TotalCentavos = tc.origemCliente, tc.totalCliente
+			if err := s.Confirmar(c); err != nil {
+				t.Fatal(err)
+			}
+			c2, err := s.Obter(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c2.TotalCentavos != tc.total || c2.DescontoCentavos != tc.descto || c2.Origem != tc.origemBanco {
+				t.Fatalf("total=%d desconto=%d origem=%s, esperava %d/%d/%s",
+					c2.TotalCentavos, c2.DescontoCentavos, c2.Origem, tc.total, tc.descto, tc.origemBanco)
+			}
+		})
+	}
+}
+
+func TestPrepararTotais(t *testing.T) {
+	itens := func() []Item {
+		return []Item{{NomeBruto: "A", Quantidade: 1, TotalCentavos: 700}, {NomeBruto: "B", Quantidade: 2, PrecoUnitarioCentavos: 250}}
+	}
+	casos := []struct {
+		nome          string
+		origem        string
+		total         int64
+		wTotal, wDesc int64
+	}{
+		{"manual: total segue os itens", "manual", 100, 1200, 0},
+		{"importada: diferença vira desconto", "qrcode", 1000, 1000, 200},
+		{"importada: itens faltantes não geram desconto", "llm", 1500, 1500, 0},
+		{"total 0 vira a soma", "qrcode", 0, 1200, 0},
+	}
+	for _, tc := range casos {
+		c := Compra{Origem: tc.origem, TotalCentavos: tc.total, DescontoCentavos: 999, Itens: itens()}
+		if err := prepararTotais(&c); err != nil {
+			t.Fatalf("%s: %v", tc.nome, err)
+		}
+		if c.TotalCentavos != tc.wTotal || c.DescontoCentavos != tc.wDesc {
+			t.Errorf("%s: total=%d desconto=%d, esperava %d/%d", tc.nome, c.TotalCentavos, c.DescontoCentavos, tc.wTotal, tc.wDesc)
+		}
+	}
+	if err := prepararTotais(&Compra{Itens: []Item{{NomeBruto: "  "}}}); err == nil {
+		t.Error("item sem nome aceito")
+	}
+}
+
+// Unidades entram canônicas; o produto criado na confirmação herda kg/L, o resto vira un.
+func TestUnidadesCanonicas(t *testing.T) {
+	casos := []struct {
+		entrada, item, produto string
+	}{
+		{"KG", "kg", "kg"},
+		{"Kg", "kg", "kg"},
+		{"l", "L", "L"},
+		{"LT", "L", "L"},
+		{"", "un", "un"},
+		{"UN", "un", "un"},
+		{"G", "g", "un"},
+		{"PCT", "pct", "un"},
+	}
+	s, _ := montar(t)
+	var itens []Item
+	for i, tc := range casos {
+		itens = append(itens, Item{NomeBruto: "ITEM " + tc.entrada + string(rune('A'+i)), Quantidade: 1, TotalCentavos: 100,
+			Unidade: tc.entrada, NovoProdutoNome: "Produto " + string(rune('A'+i))})
+	}
+	id, err := s.Criar(Compra{Data: "2026-12-10T10:00", Origem: "qrcode", Itens: itens})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Obter(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirmar(c); err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range casos {
+		var un, unProd string
+		if err := s.C.QueryRow(`SELECT i.unit, p.default_unit FROM items i JOIN products p ON p.id = i.product_id
+			WHERE i.purchase_id=? AND p.canonical_name=?`, id, "Produto "+string(rune('A'+i))).Scan(&un, &unProd); err != nil {
+			t.Fatalf("%q: %v", tc.entrada, err)
+		}
+		if un != tc.item || unProd != tc.produto {
+			t.Errorf("unidade %q: item=%q produto=%q, esperava %q/%q", tc.entrada, un, unProd, tc.item, tc.produto)
+		}
+	}
+}
+
+func TestChaveDeAcesso(t *testing.T) {
+	chave := func(d string) string { return strings.Repeat(d, 44) }
+	casos := []struct {
+		nome, entrada, gravada string
+		erro                   bool
+	}{
+		{"vazia", "  ", "", false},
+		{"só dígitos", chave("1"), chave("1"), false},
+		{"grupos com espaço", strings.TrimSpace(strings.Repeat("2222 ", 11)), chave("2"), false},
+		{"pontos e espaços nas pontas", " " + strings.Repeat("3333.", 10) + "3333 ", chave("3"), false},
+		{"curta", "123", "", true},
+		{"43 dígitos", chave("4")[:43], "", true},
+		{"com letra", chave("5")[:43] + "X", "", true},
+	}
+	for _, tc := range casos {
+		t.Run(tc.nome, func(t *testing.T) {
+			s, _ := montar(t)
+			id, err := s.Criar(Compra{Data: "2026-12-10T10:00", Origem: "qrcode", ChaveAcesso: tc.entrada,
+				Itens: []Item{{NomeBruto: "A", Quantidade: 1, TotalCentavos: 100}}})
+			if tc.erro {
+				if err == nil || !strings.Contains(err.Error(), "44 dígitos") {
+					t.Fatalf("erro = %v, esperava '44 dígitos'", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := s.Obter(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.ChaveAcesso != tc.gravada {
+				t.Fatalf("gravada %q, esperava %q", c.ChaveAcesso, tc.gravada)
+			}
+			// Confirmar passa pela mesma validação (chave editada na revisão).
+			c.ChaveAcesso = "999"
+			if err := s.Confirmar(c); err == nil || !strings.Contains(err.Error(), "44 dígitos") {
+				t.Fatalf("Confirmar aceitou chave curta: %v", err)
+			}
+		})
+	}
+}
+
+func TestChaveDuplicadaErroAmigavel(t *testing.T) {
+	s, _ := montar(t)
+	k1, k2 := strings.Repeat("1", 44), strings.Repeat("2", 44)
+	item := []Item{{NomeBruto: "A", Quantidade: 1, TotalCentavos: 100}}
+	if _, err := s.Criar(Compra{Data: "2026-12-10T10:00", Origem: "qrcode", ChaveAcesso: k1, Itens: item}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Criar(Compra{Data: "2026-12-10T10:00", Origem: "qrcode", ChaveAcesso: k1, Itens: item})
+	if err == nil || err.Error() != "esta chave de acesso já pertence a outra compra" {
+		t.Fatalf("Criar: erro = %v", err)
+	}
+	id2, err := s.Criar(Compra{Data: "2026-12-10T10:00", Origem: "qrcode", ChaveAcesso: k2, Itens: item})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Obter(id2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.ChaveAcesso = k1 // usuário digitou na revisão a chave de outra compra
+	if err := s.Confirmar(c); err == nil || err.Error() != "esta chave de acesso já pertence a outra compra" {
+		t.Fatalf("Confirmar: erro = %v", err)
+	}
+	c2, err := s.Obter(id2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.Status != "review" || c2.ChaveAcesso != k2 {
+		t.Fatalf("falha deixou rastro: status=%s chave=%s", c2.Status, c2.ChaveAcesso)
+	}
+}
+
+// O nome cru não é EAN: Criar não pode casar produto procurando o nome na coluna ean.
+func TestCriarNaoCasaEANPeloNome(t *testing.T) {
+	s, cat := montar(t)
+	if _, err := cat.SalvarProduto(catalogo.Produto{Nome: "Arroz", EAN: "7891234567890"}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.Criar(Compra{Data: "2026-12-10T10:00", Itens: []Item{
+		{NomeBruto: "7891234567890", Quantidade: 1, TotalCentavos: 100},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Obter(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Itens[0].ProdutoID != 0 {
+		t.Fatalf("nome cru casou por EAN: produto %d", c.Itens[0].ProdutoID)
 	}
 }

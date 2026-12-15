@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"time"
 
+	"gestor/internal/config"
 	"gestor/internal/extracao"
 )
 
@@ -26,11 +27,11 @@ type UsoIA struct {
 
 func mesAtual() string { return time.Now().Format("2006-01") }
 
-func (a *App) usoDoMes() (UsoIA, error) {
+func (a *App) usoDoMes(cfg config.Config) (UsoIA, error) {
 	u := UsoIA{
 		Mes:               mesAtual(),
-		OrcamentoMicroUSD: int64(a.cfg.OrcamentoMensalUSD * 1e6),
-		Desligada:         a.cfg.IADesligada,
+		OrcamentoMicroUSD: int64(cfg.OrcamentoMensalUSD * 1e6),
+		Desligada:         cfg.IADesligada,
 	}
 	err := a.db.C.QueryRow("SELECT chamadas, tokens_entrada, tokens_saida, custo_micro_usd FROM ia_uso WHERE mes=?", u.Mes).
 		Scan(&u.Chamadas, &u.TokensEntrada, &u.TokensSaida, &u.CustoMicroUSD)
@@ -50,10 +51,12 @@ func (a *App) registrarStatusIA(status, erro string) {
 		status, erro, time.Now().Format(time.RFC3339))
 }
 
-func (a *App) ObterUsoIA() (UsoIA, error) { return a.usoDoMes() }
+func (a *App) ObterUsoIA() (UsoIA, error) { return a.usoDoMes(a.config()) }
 
-func (a *App) iaDentroDoOrcamento() bool {
-	u, err := a.usoDoMes()
+// iaDentroDoOrcamento recebe o retrato da config de quem vai chamar a IA: o orçamento
+// conferido é o mesmo da chamada.
+func (a *App) iaDentroDoOrcamento(cfg config.Config) bool {
+	u, err := a.usoDoMes(cfg)
 	if err != nil {
 		return false // na dúvida, não gasta
 	}
@@ -70,8 +73,8 @@ func custoMicro(uso extracao.Uso, provedor string) int64 {
 	return int64(float64(uso.TokensEntrada)*in + float64(uso.TokensSaida)*out + 0.5)
 }
 
-func (a *App) registrarUsoIA(uso extracao.Uso) {
-	custo := custoMicro(uso, a.cfg.Provedor)
+func (a *App) registrarUsoIA(uso extracao.Uso, provedor string) {
+	custo := custoMicro(uso, provedor)
 	_, _ = a.db.C.Exec(`INSERT INTO ia_uso (mes, chamadas, tokens_entrada, tokens_saida, custo_micro_usd)
 		VALUES (?,1,?,?,?)
 		ON CONFLICT(mes) DO UPDATE SET

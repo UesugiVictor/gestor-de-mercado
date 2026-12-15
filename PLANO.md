@@ -1,6 +1,6 @@
 # Gestor de Mercado — Plano do App
 
-> Data: 2026-12-14 · Atualizado: 2026-12-15 · Status: **v0.5.0 + hardening da auditoria (v0.5.1 em desenvolvimento, §8)** — F0–F3 (QR local + SEFAZ-MG + chave impressa + colar HTML; parser validado com HTML real) + F5 parcial (histórico de preços + estatísticas por mercado) + classificação por IA com **orçamento mensal honesto (thinking incluso), tetos por chamada e status visível** + hardening da chave + exportação do banco. **Gemini só para raciocínio; nenhuma IA lê fotos.** Próximas: F4, F6, ranking por produto.
+> Data: 2026-12-14 · Atualizado: 2026-12-15 · Status: **v0.5.2 — segunda auditoria (cálculos, estabilidade, robustez; §8)** — F0–F3 (QR local + SEFAZ-MG + chave impressa + colar HTML; parser validado com HTML real) + F5 parcial (histórico de preços + estatísticas por mercado) + classificação por IA com **orçamento mensal honesto (thinking incluso), tetos por chamada e status visível** + hardening da chave + exportação do banco. **Gemini só para raciocínio; nenhuma IA lê fotos.** Próximas: F4, F6, ranking por produto.
 
 ## 1. Visão
 
@@ -54,7 +54,8 @@ internal/
   janelas/    ponte Wails (window.go.janelas.App): importação, revisão, IA, config
   extracao/   qr.go · sefaz.go · classificar.go · gemini.go · openai.go · extracao.go
   catalogo/   stores, categories, products, product_aliases
-  compras/    ciclo review → confirmed, totais/desconto, dedup por chave
+  compras/    ciclo review → confirmed (confirmação atômica), totais/desconto, dedup por chave
+  unidades/   vocabulário canônico de unidades (un/kg/g/L/ml) usado em toda entrada
   analises/   queries dos dashboards
   config/     config.json 0600 atômico + fallback de corrupção
   (servidor/ e lista/ chegam na F4/F6 — ainda não existem)
@@ -104,6 +105,12 @@ Notas de implementação:
 - **IA (v0.3.0, decisão do usuário):** nenhuma IA lê fotos. O provedor configurado (Gemini por
   padrão, com os créditos dele) é usado **só na classificação** — chamada de texto com os nomes
   desconhecidos + categorias + produtos conhecidos. Extração por visão foi removida do código.
+- **Chave de acesso (v0.5.2):** 44 dígitos **com DV módulo 11 conferido** (digitação errada é
+  barrada antes de consultar); chave de outra UF não é consultada no portal de MG (aviso +
+  colar HTML/manual).
+- **URL do QR (v0.5.2):** só é buscada se for `http(s)` de host `*.gov.br`, inclusive em cada
+  redirect (máx. 5) — um QR forjado não faz o app requisitar a rede local. QR de MG com URL
+  estranha mas chave válida usa a URL oficial montada da chave.
 - **Dedup:** `access_key UNIQUE` (avisa nota já importada). Heurística sem chave
   (mesma loja + data + total) **não implementada**.
 - **Valores:** sempre em centavos (INTEGER). Nada de float para dinheiro.
@@ -290,14 +297,17 @@ JOIN purchases p  ON p.id = i.purchase_id AND p.status = 'confirmed'
 LEFT JOIN products pr ON pr.id = i.product_id
 GROUP BY month, category_id;
 
--- histórico de preços por produto/mercado, normalizado p/ unidade base (kg/L/un)
+-- histórico de preços por produto/mercado, normalizado p/ unidade base (kg/L/un).
+-- Migration 007: preço base = total ÷ quantidade (× 1000 para g/ml). unit_price_cents é
+-- centavo inteiro por grama e perdia até ~10% (350 g por R$ 7,99 → R$ 20,00/kg em vez de
+-- R$ 22,83/kg). Quantidade 0 cai no preço unitário. Unidades já canônicas (un/kg/g/L/ml).
 CREATE VIEW v_price_history AS
 SELECT pr.id AS product_id, pr.canonical_name,
        s.id  AS store_id,   s.name AS store_name,
        p.purchased_at, i.unit_price_cents,
-       CASE i.unit WHEN 'g' THEN i.unit_price_cents * 1000.0
-                   WHEN 'ml' THEN i.unit_price_cents * 1000.0
-                   ELSE i.unit_price_cents * 1.0 END AS base_unit_price_cents,
+       (CASE WHEN i.quantity > 0 THEN i.total_cents * 1.0 / i.quantity
+             ELSE i.unit_price_cents * 1.0 END)
+       * (CASE i.unit WHEN 'g' THEN 1000 WHEN 'ml' THEN 1000 ELSE 1 END) AS base_unit_price_cents,
        CASE i.unit WHEN 'g' THEN 'kg' WHEN 'ml' THEN 'L' ELSE i.unit END AS base_unit
 FROM items i
 JOIN purchases p   ON p.id = i.purchase_id AND p.status = 'confirmed'
@@ -362,7 +372,7 @@ Exportação CSV/JSON (compras + itens) entra na F1 — barato e mantém a ponte
 com o app financeiro. **Exportação de cópia do banco (.db via VACUUM INTO, diálogo de salvar)
 implementada na v0.2.1** em Configurações; a cópia não inclui fotos nem a chave de API.
 
-**Hardening da auditoria (2026-12-15, v0.5.1 em desenvolvimento):** alias reaponta com a
+**Hardening da auditoria (2026-12-15, v0.5.1):** alias reaponta com a
 correção; total derivado dos itens preparados + negativos rejeitados; config atômico com
 fallback de corrupção e aviso; total pago preservado + `discount_cents` registrado (itens
 intactos) + desconto do mês no dashboard; heurística do milhar; cache de busca separado do
@@ -371,6 +381,24 @@ sem chamadas invisíveis; recover no leitor de QR, fim dos órfãos em `notas/`,
 emissão ancorada + aviso, EAN/CNPJ no parser, mês sem truncamento, confirmação antes de
 descartar edições, FK de categoria em itens, quantidade zero respeitada, backup periódico
 semanal (4 cópias) + quick_check na abertura, cosméticos; 56 testes.
+
+**Segunda auditoria (2026-12-15, v0.5.2):**
+- *Cálculos:* preço base do histórico por total ÷ quantidade (fim da perda de precisão em
+  g/ml); unidades canônicas em toda entrada (`internal/unidades`) e migration 007 normalizando
+  o histórico ("KG"/"LT"/"l" → kg/L); dashboard com barra **"Não detalhado"** quando os itens
+  somam menos que o pago — vale sempre **Σ barras − desconto = total**; ticket médio
+  arredondado (não truncado); `centavosBR` com `math.Round`.
+- *Estabilidade:* `Confirmar` atômica (produto sugerido + itens + aliases numa só tx; falha
+  não deixa produto órfão nem alias pela metade); origem lida do banco, não da tela;
+  compra manual que falha na confirmação é desfeita (retry não duplica); `cfg` protegido por
+  mutex (Wails chama métodos em goroutines); trava de instância única; `quick_check` antes
+  de migrar; `SalvarProduto`/`ExcluirProduto` em tx; erros UNIQUE viram mensagens claras.
+- *Robustez/segurança:* DV da chave de acesso; allowlist `.gov.br` para a URL do QR e seus
+  redirects; `AbrirConsulta` só abre portal SEFAZ; chave de outra UF avisada; data inválida
+  da nota vira "hoje + aviso" em vez de derrubar a importação; mapeamento de colunas do
+  layout 2 determinístico; regex pré-compiladas; backups 0600; nomes repetidos deduplicados
+  antes da IA e aviso quando o teto de 60 nomes corta itens.
+- *Testes:* 56 → 112 (inclui `-race` na ponte do app); `gofmt` em todo o código.
 
 ## 9. Riscos
 
@@ -382,7 +410,7 @@ semanal (4 cópias) + quick_check na abertura, cosméticos; 56 testes.
 | Privacidade/custo do LLM | **foto nunca sai da máquina** (QR local); IA só recebe nomes em texto, com kill switch e orçamento mensal; modelo flash é barato |
 | Free tier do Gemini treina com os dados e tem limite diário por projeto | resolvido: tier pago com os créditos do usuário; DeepSeek flash como alternativa |
 | Visão do DeepSeek é recente (ago/2026); qualidade em cupom térmico não comprovada | spike na F0 com foto real; Gemini como plano B; avaliar API de OCR dedicada do DeepSeek |
-| Normalização de unidades (kg vs g, pack vs un) | unidades base kg/L/un na view de preços; revisão mostra unidade editável |
+| Normalização de unidades (kg vs g, pack vs un) | vocabulário canônico (`internal/unidades`) aplicado na extração, no editor e no histórico (migration 007); unidades base kg/L/un na view de preços; revisão mostra unidade editável |
 | Wails v3 (alpha) vs v2 | ficar no v2.17.1 já instalado |
 
 ## 10. Decisões fechadas (2026-12-14)
@@ -406,3 +434,9 @@ semanal (4 cópias) + quick_check na abertura, cosméticos; 56 testes.
    por geração; risco de 400 não compensa centavos).
 8. **Config (2026-12-15):** escrita atômica (temp+rename+sync); corrupção preserva `.bak` e
    abre com padrões + aviso visível, em vez de trancar o app.
+9. **Invariante do dashboard (2026-12-15, v0.5.2):** barras = valores dos itens por categoria
+   + "Não detalhado" (pago − itens, quando os itens somam menos); desconto = itens − pago
+   (quando somam mais). Sempre Σ barras − desconto = total pago do mês.
+10. **Atomicidade da confirmação (2026-12-15, v0.5.2):** tudo que nasce da confirmação
+    (produto sugerido, itens, aliases) entra numa única transação; o catálogo expõe variantes
+    `…Com(Executor)` para rodar dentro da tx sem travar a conexão única.

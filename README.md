@@ -19,19 +19,21 @@ go run ./cmd/gestor -banco /tmp/teste.db   # banco alternativo para testes
 ## Gerar o .app
 
 ```sh
-scripts/build.sh v0.5.1        # testes + vet + ícone + dist/Gestor de Mercado.app
+scripts/build.sh v0.5.2        # testes + vet + ícone + dist/Gestor de Mercado.app
 ```
 
 ## Como a nota é lida (v0.3.x)
 
 1. **QR local** (gozxing, puro Go): sem IA, sem rede, custo zero. A foto é convertida para PNG
    no navegador do app (resolve HEIC do iPhone).
-2. **SEFAZ-MG** pela URL do QR (HTTP puro, sem credenciais): itens exatos da consulta
+2. **SEFAZ-MG** pela URL do QR (HTTP puro, sem credenciais; só hosts `*.gov.br`, inclusive nos
+   redirects — um QR forjado não faz o app acessar a rede local): itens exatos da consulta
    (nome, quantidade, unidade, valores), com EAN (8–14 dígitos) e CNPJ quando o portal os expõe.
    Código interno de 7 dígitos não vira EAN.
 3. **Se não der dados** (sem QR, Cloudflare/captcha, layout): o app avisa e oferece
    **abrir a consulta no navegador + colar o HTML** (parser local), **usar a chave de 44 dígitos
-   impressa na nota** (botão 🔑) ou **entrada manual**.
+   impressa na nota** (botão 🔑; o dígito verificador é conferido e chave de outro estado é
+   avisada, pois só a consulta de MG está automatizada) ou **entrada manual**.
    *Nota: a SEFAZ-MG exige desafio Cloudflare para consultas automatizadas (confirmado com nota
    real); o caminho navegador + colar HTML é o que funciona sem IA.*
 4. **Gemini (ou outro provedor) só classifica**: sugestão de categoria, vínculo com produto
@@ -66,11 +68,24 @@ Sem chave, o app funciona normalmente com entrada manual de compras.
 - Botão **♻️ Reprocessar HTML** re-extrai a compra do HTML bruto salvo com o parser atual
   (conserta compras importadas por versões antigas, sem reimportar).
 
+## Como os números são calculados
+
+- **Dinheiro** sempre em centavos inteiros. Compra importada guarda o **total pago** da nota;
+  se os itens somam mais, a diferença vira **desconto** (itens intactos). Compra manual: total =
+  soma dos itens.
+- **Dashboard do mês**: barras = itens por categoria + **"Não detalhado"** (quando os itens de
+  uma nota somam menos que o pago — item faltando). Vale sempre
+  **Σ barras − desconto = total pago**. Ticket médio arredondado ao centavo.
+- **Unidades** canônicas em toda entrada (`un`, `kg`, `g`, `L`, `ml`; "KG", "LT", "l" etc. são
+  normalizados). **Histórico de preços** por unidade-base (kg/L/un) calculado de
+  total ÷ quantidade (× 1000 para g/ml) — sem perda de precisão em itens pesados em gramas.
+
 ## Onde ficam os dados
 
 `~/Library/Application Support/GestorDeMercado/` — `dados.db` (SQLite), `config.json` (0600,
 contém a chave de API) e `notas/` (fotos originais). Backups automáticos antes de migrations em
-`backups/`. O `config.json` é gravado atomicamente (temp + rename); se corromper, o app abre com
+`backups/` (arquivos 0600; cópia semanal, 4 mantidas; integridade conferida antes de migrar).
+Só uma instância do app abre por vez (trava de instância única). O `config.json` é gravado atomicamente (temp + rename); se corromper, o app abre com
 os padrões, preserva a cópia em `config.json.corrompido-*.bak` e avisa na tela.
 
 ## Estado do roadmap (PLANO.md §8)
@@ -82,7 +97,7 @@ os padrões, preserva a cópia em `config.json.corrompido-*.bak` e avisa na tela
   preços, estatísticas por mercado, configurações, exportação de cópia do banco (.db).
 - **F5 parcial**: evolução de preços por produto e estatísticas por mercado prontos;
   ranking de mercados **por produto** pendente.
-- **Hardening da auditoria (2026-12-15, v0.5.1 em desenvolvimento)**: correção de alias
+- **Hardening da auditoria (2026-12-15, v0.5.1)**: correção de alias
   reaponta o produto (upsert); total da compra derivado dos itens preparados e negativos
   rejeitados; config atômico + fallback de corrupção; total pago da nota preservado com
   desconto registrado (itens intactos) e desconto do mês visível no dashboard; "1.234"
@@ -92,5 +107,12 @@ os padrões, preserva a cópia em `config.json.corrompido-*.bak` e avisa na tela
   arquivos órfãos, data de emissão ancorada com aviso, EAN/CNPJ no parser, mês sem truncamento,
   confirmação antes de descartar edições, FK de categoria, quantidade zero respeitada,
   backup periódico semanal + quick_check; 56 testes.
+- **Segunda auditoria (2026-12-15, v0.5.2)**: preço base do histórico por total ÷ quantidade
+  (corrige até ~10% de erro em itens em g/ml), unidades canônicas + migration 007, barra
+  "Não detalhado" no dashboard, ticket médio arredondado; confirmação de compra atômica (uma
+  transação) com origem lida do banco, compra manual sem duplicata no retry, mutex na
+  configuração, instância única, quick_check antes de migrar; DV da chave de acesso, allowlist
+  `.gov.br` para a URL do QR, aviso de UF fora de MG, data inválida não derruba a importação,
+  erros de duplicidade legíveis, backups 0600; 112 testes. Detalhes em PLANO.md §8.
 - **Próximos**: F4 servidor LAN para upload pelo celular, F6 lista de compras por frequência
   e ranking de mercados por produto.

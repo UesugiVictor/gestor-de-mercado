@@ -1,9 +1,12 @@
 package banco
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -201,5 +204,248 @@ func TestBackupPeriodicoSemanalERetencao(t *testing.T) {
 	periodicos, _ = filepath.Glob(filepath.Join(pasta, "periodico-*.db"))
 	if len(periodicos) != 4 {
 		t.Fatalf("retenção deveria manter 4: %d", len(periodicos))
+	}
+}
+
+// abrirNoFormato6 cria um banco atual e o devolve ao formato 6, como se fosse de uma
+// versão antiga: a próxima Abrir reaplica a 007 sobre os dados que o teste plantar.
+func abrirNoFormato6(t *testing.T) (*DB, string) {
+	t.Helper()
+	caminho := filepath.Join(t.TempDir(), "dados.db")
+	d, err := Abrir(caminho)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.C.Exec("PRAGMA user_version = 6"); err != nil {
+		t.Fatal(err)
+	}
+	return d, caminho
+}
+
+func TestMigracao007NormalizaUnidades(t *testing.T) {
+	casos := []struct{ antes, depois string }{
+		{"KG", "kg"},
+		{" Kg ", "kg"},
+		{"kgs", "kg"},
+		{"LT", "L"},
+		{"l", "L"},
+		{"Litro", "L"},
+		{"G", "g"},
+		{"GR", "g"},
+		{"ML", "ml"},
+		{"UN", "un"},
+		{"UND", "un"},
+		{"", "un"},
+		{"  ", "un"},
+		{"pct", "pct"},
+		{"CX", "cx"},
+	}
+	d, caminho := abrirNoFormato6(t)
+	if _, err := d.C.Exec(`INSERT INTO purchases (id, purchased_at, total_cents, source, status)
+		VALUES (1, '2026-12-10T10:00', 0, 'manual', 'confirmed')`); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range casos {
+		if _, err := d.C.Exec(`INSERT INTO items (id, purchase_id, raw_name, unit, unit_price_cents, total_cents)
+			VALUES (?, 1, 'X', ?, 0, 0)`, i+1, c.antes); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.C.Exec(`INSERT INTO products (id, canonical_name, default_unit) VALUES (?, ?, ?)`,
+			i+1, fmt.Sprintf("Produto %d", i), c.antes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.Fechar()
+
+	d2, err := Abrir(caminho)
+	if err != nil {
+		t.Fatalf("migration 007 falhou: %v", err)
+	}
+	defer d2.Fechar()
+	for i, c := range casos {
+		var item, produto string
+		if err := d2.C.QueryRow("SELECT unit FROM items WHERE id=?", i+1).Scan(&item); err != nil {
+			t.Fatal(err)
+		}
+		if err := d2.C.QueryRow("SELECT default_unit FROM products WHERE id=?", i+1).Scan(&produto); err != nil {
+			t.Fatal(err)
+		}
+		if item != c.depois || produto != c.depois {
+			t.Errorf("%q: item=%q produto=%q, esperava %q", c.antes, item, produto, c.depois)
+		}
+	}
+}
+
+func TestPrecoBaseUsaTotalSobreQuantidade(t *testing.T) {
+	casos := []struct {
+		nome        string
+		quantidade  float64
+		unidade     string
+		unitario    int64
+		total       int64
+		base        float64
+		unidadeBase string
+	}{
+		// 350 g por R$ 7,99: o unitário inteiro (2 ¢/g) daria R$ 20,00/kg.
+		{"gramas", 350, "g", 2, 799, 799.0 / 350 * 1000, "kg"},
+		{"mililitros", 200, "ml", 3, 549, 549.0 / 200 * 1000, "L"},
+		{"quilo pesado", 0.512, "kg", 3990, 2043, 2043 / 0.512, "kg"},
+		{"unidade", 3, "un", 450, 1350, 450, "un"},
+		{"quantidade zero cai no unitário", 0, "un", 500, 0, 500, "un"},
+		{"quantidade zero em gramas", 0, "g", 2, 0, 2000, "kg"},
+	}
+	d, err := Abrir(filepath.Join(t.TempDir(), "dados.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Fechar()
+	if _, err := d.C.Exec(`INSERT INTO purchases (id, purchased_at, total_cents, source, status)
+		VALUES (1, '2026-12-10T10:00', 0, 'manual', 'confirmed'), (2, '2026-12-11T10:00', 0, 'manual', 'review')`); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range casos {
+		if _, err := d.C.Exec(`INSERT INTO products (id, canonical_name) VALUES (?, ?)`, i+1, c.nome); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.C.Exec(`INSERT INTO items (purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents)
+			VALUES (1, ?, 'X', ?, ?, ?, ?), (2, ?, 'RASCUNHO', 1, 'un', 1, 1)`,
+			i+1, c.quantidade, c.unidade, c.unitario, c.total, i+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, c := range casos {
+		t.Run(c.nome, func(t *testing.T) {
+			rows, err := d.C.Query(`SELECT base_unit_price_cents, base_unit, unit_price_cents
+				FROM v_price_history WHERE product_id=?`, i+1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			n := 0
+			for rows.Next() {
+				n++
+				var base float64
+				var unidade string
+				var unitario int64
+				if err := rows.Scan(&base, &unidade, &unitario); err != nil {
+					t.Fatal(err)
+				}
+				if math.Abs(base-c.base) > 1e-6 || unidade != c.unidadeBase || unitario != c.unitario {
+					t.Errorf("base=%v %s unit=%d, esperava %v %s unit=%d", base, unidade, unitario, c.base, c.unidadeBase, c.unitario)
+				}
+			}
+			if n != 1 {
+				t.Errorf("linhas = %d, esperava 1 (rascunho não entra)", n)
+			}
+		})
+	}
+}
+
+// Banco corrompido não pode ser migrado (nem copiado como "antes-de-migrar"): o
+// quick_check roda antes e nada é alterado.
+func TestQuickCheckAntesDeMigrar(t *testing.T) {
+	d, caminho := abrirNoFormato6(t)
+	if _, err := d.C.Exec("CREATE TABLE lastro (x TEXT)"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 400; i++ {
+		if _, err := d.C.Exec("INSERT INTO lastro VALUES (?)", fmt.Sprintf("%0200d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.C.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		t.Fatal(err)
+	}
+	var raiz int
+	if err := d.C.QueryRow("SELECT rootpage FROM sqlite_master WHERE name='lastro'").Scan(&raiz); err != nil {
+		t.Fatal(err)
+	}
+	var tamPagina int
+	if err := d.C.QueryRow("PRAGMA page_size").Scan(&tamPagina); err != nil {
+		t.Fatal(err)
+	}
+	d.Fechar()
+	pasta := filepath.Join(filepath.Dir(caminho), "backups")
+	antes, _ := filepath.Glob(filepath.Join(pasta, "antes-de-migrar-*.db"))
+
+	// Lixo na página-raiz da tabela: o cabeçalho (página 1, sqlite_master) fica intacto.
+	f, err := os.OpenFile(caminho, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lixo := make([]byte, tamPagina)
+	for i := range lixo {
+		lixo[i] = 0xA5
+	}
+	if _, err := f.WriteAt(lixo, int64(raiz-1)*int64(tamPagina)); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	d2, err := Abrir(caminho)
+	if err == nil {
+		d2.Fechar()
+		t.Fatal("banco corrompido abriu sem erro")
+	}
+	if !strings.Contains(err.Error(), "banco corrompido") {
+		t.Fatalf("erro = %v, esperava a mensagem de banco corrompido", err)
+	}
+	depois, _ := filepath.Glob(filepath.Join(pasta, "antes-de-migrar-*.db"))
+	if len(depois) != len(antes) {
+		t.Fatalf("backup antes-de-migrar criado para banco corrompido: %v", depois)
+	}
+	cabecalho := make([]byte, 64)
+	f, err = os.Open(caminho)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.ReadAt(cabecalho, 0); err != nil {
+		t.Fatal(err)
+	}
+	if versao := binary.BigEndian.Uint32(cabecalho[60:64]); versao != 6 {
+		t.Fatalf("user_version = %d após recusa, esperava 6 (nada alterado)", versao)
+	}
+}
+
+func TestBackupsSoParaODono(t *testing.T) {
+	d, caminho := abrirNoFormato6(t)
+	d.Fechar()
+	pasta := filepath.Join(filepath.Dir(caminho), "backups")
+	// Pasta pré-existente frouxa: Abrir precisa apertá-la, MkdirAll sozinho não aperta.
+	if err := os.Chmod(pasta, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(caminho), 0755); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := Abrir(caminho)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Fechar()
+	for _, padrao := range []string{"antes-de-migrar-*.db", "periodico-*.db"} {
+		arquivos, _ := filepath.Glob(filepath.Join(pasta, padrao))
+		if len(arquivos) == 0 {
+			t.Fatalf("nenhum backup %s", padrao)
+		}
+		for _, a := range arquivos {
+			info, err := os.Stat(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0600 {
+				t.Errorf("%s com permissão %o, esperava 600", filepath.Base(a), info.Mode().Perm())
+			}
+		}
+	}
+	for _, p := range []string{pasta, filepath.Dir(caminho)} {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0700 {
+			t.Errorf("pasta %s com permissão %o, esperava 700", p, info.Mode().Perm())
+		}
 	}
 }

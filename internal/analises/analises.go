@@ -4,6 +4,7 @@ package analises
 
 import (
 	"database/sql"
+	"sort"
 
 	"gestor/internal/compras"
 )
@@ -26,18 +27,18 @@ type ResumoMes struct {
 }
 
 type PontoPreco struct {
-	Data               string  `json:"data"`
-	MercadoNome        string  `json:"mercado_nome"`
-	PrecoBaseCentavos  float64 `json:"preco_base_centavos"`
-	UnidadeBase        string  `json:"unidade_base"`
-	PrecoUnitCentavos  int64   `json:"preco_unit_centavos"`
+	Data              string  `json:"data"`
+	MercadoNome       string  `json:"mercado_nome"`
+	PrecoBaseCentavos float64 `json:"preco_base_centavos"`
+	UnidadeBase       string  `json:"unidade_base"`
+	PrecoUnitCentavos int64   `json:"preco_unit_centavos"`
 }
 
 type EstatMercado struct {
-	MercadoNome       string `json:"mercado_nome"`
-	NumCompras        int    `json:"num_compras"`
-	TotalCentavos     int64  `json:"total_centavos"`
-	TicketMedio       int64  `json:"ticket_medio"`
+	MercadoNome   string `json:"mercado_nome"`
+	NumCompras    int    `json:"num_compras"`
+	TotalCentavos int64  `json:"total_centavos"`
+	TicketMedio   int64  `json:"ticket_medio"`
 }
 
 type Servico struct{ C *sql.DB }
@@ -68,9 +69,7 @@ func (s *Servico) ResumoDoMes(mes string) (ResumoMes, error) {
 	if err != nil {
 		return r, err
 	}
-	if r.NumCompras > 0 {
-		r.TicketMedioCentavos = r.TotalCentavos / int64(r.NumCompras)
-	}
+	r.TicketMedioCentavos = mediaArredondada(r.TotalCentavos, r.NumCompras)
 	rows, err := s.C.Query(`SELECT COALESCE(v.category_id,0), COALESCE(c.name,'Sem categoria'),
 		COALESCE(c.color,'#94a3b8'), v.total_cents
 		FROM v_monthly_category v LEFT JOIN categories c ON c.id = v.category_id
@@ -89,6 +88,27 @@ func (s *Servico) ResumoDoMes(mes string) (ResumoMes, error) {
 	if err := rows.Err(); err != nil {
 		return r, err
 	}
+	// Barras somam itens (bruto) e o total é o pago (líquido): quando os itens somam mais,
+	// a diferença é o desconto, já exibido; quando somam menos (item faltando, parser), o
+	// buraco não aparecia em lugar nenhum. Vira a barra "Não detalhado", e vale sempre
+	// Σ barras − desconto = total.
+	var naoDetalhado int64
+	err = s.C.QueryRow(`SELECT COALESCE(SUM(MAX(0, p.total_cents -
+			COALESCE((SELECT SUM(i.total_cents) FROM items i WHERE i.purchase_id = p.id), 0))), 0)
+		FROM purchases p
+		WHERE p.status='confirmed' AND strftime('%Y-%m', p.purchased_at)=?`, mes).Scan(&naoDetalhado)
+	if err != nil {
+		return r, err
+	}
+	if naoDetalhado > 0 {
+		r.PorCategoria = append(r.PorCategoria, GastoCategoria{
+			CategoriaID: 0, Nome: "Não detalhado", Cor: "#64748b", Centavos: naoDetalhado,
+		})
+		// Estável: empates mantêm a ordem do SQL e a barra nova fica depois das iguais.
+		sort.SliceStable(r.PorCategoria, func(a, b int) bool {
+			return r.PorCategoria[a].Centavos > r.PorCategoria[b].Centavos
+		})
+	}
 	ultimas, err := s.ultimasDoMes(mes, 5)
 	if err != nil {
 		return r, err
@@ -102,7 +122,7 @@ func (s *Servico) ultimasDoMes(mes string, limite int) ([]compras.Resumo, error)
 		(SELECT COUNT(*) FROM items i WHERE i.purchase_id=p.id)
 		FROM purchases p LEFT JOIN stores st ON st.id = p.store_id
 		WHERE p.status='confirmed' AND strftime('%Y-%m', p.purchased_at)=?
-		ORDER BY p.purchased_at DESC LIMIT ?`, mes, limite)
+		ORDER BY p.purchased_at DESC, p.id DESC LIMIT ?`, mes, limite)
 	if err != nil {
 		return nil, err
 	}
@@ -151,10 +171,17 @@ func (s *Servico) RankingMercados() ([]EstatMercado, error) {
 		if err := rows.Scan(&e.MercadoNome, &e.NumCompras, &e.TotalCentavos); err != nil {
 			return nil, err
 		}
-		if e.NumCompras > 0 {
-			e.TicketMedio = e.TotalCentavos / int64(e.NumCompras)
-		}
+		e.TicketMedio = mediaArredondada(e.TotalCentavos, e.NumCompras)
 		lista = append(lista, e)
 	}
 	return lista, rows.Err()
+}
+
+// mediaArredondada divide arredondando ao centavo mais próximo (truncar puxava o ticket
+// médio sempre para baixo). Totais são não negativos; n <= 0 dá 0.
+func mediaArredondada(total int64, n int) int64 {
+	if n <= 0 {
+		return 0
+	}
+	return (total + int64(n)/2) / int64(n)
 }
