@@ -235,29 +235,47 @@ func (a *App) ImportarFoto(b64, nomeArquivo string) (Importacao, error) {
 			return Importacao{Aviso: "Esta nota já foi importada (chave " + payload.Chave[:12] + "…)."}, nil
 		}
 	}
+	return a.consultarSEFAZ(payload.URL, payload.Chave, caminho)
+}
+
+// ImportarPorChave usa a chave de acesso IMPRESSA na nota — rota gratuita quando o QR não
+// é legível na foto (toda NFC-e imprime a chave de 44 dígitos).
+func (a *App) ImportarPorChave(chave string) (Importacao, error) {
+	k, err := extracao.NormalizarChave(chave)
+	if err != nil {
+		return Importacao{}, err
+	}
+	if ja, _ := a.comp.ChaveJaExiste(k); ja {
+		return Importacao{Aviso: "Esta nota já foi importada (chave " + k[:12] + "…)."}, nil
+	}
+	return a.consultarSEFAZ(extracao.URLConsultaMG(k), k, "")
+}
+
+// consultarSEFAZ consulta, parseia e grava o rascunho; se não der dados, devolve o aviso
+// com a URL pronta para abrir no navegador e colar o HTML (ou entrada manual).
+func (a *App) consultarSEFAZ(url, chave, caminho string) (Importacao, error) {
 	var res extracao.Resultado
 	var bruto string
 	var errSefaz error
-	if payload.URL != "" {
+	if url != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		res, bruto, errSefaz = extracao.Consultar(ctx, payload.URL)
+		res, bruto, errSefaz = extracao.Consultar(ctx, url)
 		cancel()
 	} else {
-		errSefaz = fmt.Errorf("o QR não trouxe URL de consulta")
+		errSefaz = fmt.Errorf("sem URL de consulta")
 	}
 	if errSefaz != nil {
-		// Guarda o HTML bruto ao lado da foto para reprocessar/afinar o parser depois.
-		if bruto != "" {
+		if bruto != "" && caminho != "" {
 			_ = os.WriteFile(caminho+".html", []byte(bruto), 0600)
 		}
 		return Importacao{
 			PrecisaManual: true,
 			Aviso:         "A consulta à SEFAZ não devolveu os itens: " + errSefaz.Error() + ". Abra a consulta no navegador (passe o desafio se houver) e cole o HTML da página, ou insira manualmente.",
-			URLConsulta:   payload.URL,
-			Chave:         payload.Chave,
+			URLConsulta:   url,
+			Chave:         chave,
 		}, nil
 	}
-	c := a.montarCompra(res, bruto, payload.Chave, caminho)
+	c := a.montarCompra(res, bruto, chave, caminho)
 	a.sugerirClassificacao(&c)
 	id, err := a.comp.Criar(c)
 	if err != nil {

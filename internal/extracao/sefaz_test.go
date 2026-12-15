@@ -76,6 +76,23 @@ func TestParsearHTMLSemItens(t *testing.T) {
 	}
 }
 
+func TestNormalizarChaveEURL(t *testing.T) {
+	k, err := NormalizarChave("3126 1204 6413 7604 7604 6500 5000 0119 4117 3835 2330")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k != "31261204641376047604650050000119411738352330" {
+		t.Fatalf("chave normalizada errada: %q", k)
+	}
+	if _, err := NormalizarChave("123"); err == nil {
+		t.Fatal("esperava erro para chave curta")
+	}
+	url := URLConsultaMG(k)
+	if url != "https://portalsped.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml?p="+k {
+		t.Fatalf("URL errada: %s", url)
+	}
+}
+
 func TestNumeroBR(t *testing.T) {
 	casos := map[string]int64{"5,20": 520, "1.234,56": 123456, "13.20": 1320, "0,35": 35}
 	for s, esperado := range casos {

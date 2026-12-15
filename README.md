@@ -21,6 +21,16 @@ go run ./cmd/gestor -banco /tmp/teste.db   # banco alternativo para testes
 scripts/build.sh v0.1.0        # testes + vet + ícone + dist/Gestor de Mercado.app
 ```
 
+## Como a nota é lida (v0.3.0)
+
+1. **QR local** (gozxing, puro Go): sem IA, sem rede, custo zero. A foto é convertida para PNG
+   no navegador do app (resolve HEIC do iPhone).
+2. **SEFAZ-MG** pela URL do QR (HTTP puro, sem credenciais): itens exatos com EAN.
+3. **Se não der dados** (sem QR, Cloudflare/captcha, layout): o app avisa e oferece
+   **abrir a consulta no navegador + colar o HTML** (parser local) ou **entrada manual**.
+4. **Gemini (ou outro provedor) só classifica**: sugestão de categoria/produto por texto,
+   com selo "IA" na revisão. **Nenhuma IA lê suas fotos.**
+
 ## Configurar a IA
 
 Em **Configurações** no app:

@@ -18,6 +18,21 @@ import (
 // Nesse caso o app oferece abrir no navegador (humano passa o desafio) e colar o HTML, ou manual.
 var ErrDesafio = errors.New("a SEFAZ exige desafio anti-bot (Cloudflare/captcha)")
 
+// NormalizarChave limpa separadores da chave de acesso impressa e valida os 44 dígitos.
+func NormalizarChave(s string) (string, error) {
+	d := reNaoDigito.ReplaceAllString(s, "")
+	if len(d) != 44 {
+		return "", fmt.Errorf("a chave de acesso tem 44 dígitos; vieram %d", len(d))
+	}
+	return d, nil
+}
+
+// URLConsultaMG monta a URL de consulta da NFC-e de MG a partir da chave (host confirmado
+// no spike de 2026-12-14: o host antigo nfce.fazenda.mg.gov.br redireciona para este).
+func URLConsultaMG(chave string) string {
+	return "https://portalsped.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml?p=" + chave
+}
+
 // Consultar busca a consulta NFC-e na URL que veio no QR. Sem credenciais nenhuma;
 // só dados públicos da nota. O HTML bruto volta junto para auditoria/reprocessamento.
 func Consultar(ctx context.Context, url string) (Resultado, string, error) {

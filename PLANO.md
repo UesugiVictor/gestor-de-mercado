@@ -1,6 +1,6 @@
 # Gestor de Mercado — Plano do App
 
-> Data: 2026-12-14 · Status: **F0–F2 + classificação por IA (v0.2.0) + hardening da chave e exportação do banco (v0.2.1)** — ver README.md. Próximas: F3 (QR/SEFAZ-MG, precisa de nota real), F4–F6.
+> Data: 2026-12-14 · Status: **v0.3.0** — F0–F2 + classificação por IA + QR local/SEFAZ-MG (F3 parcial) + hardening da chave + exportação do banco. **Gemini só para raciocínio (classificação); nenhuma IA lê fotos** (decisão do usuário). Próximas: validar parser SEFAZ com nota real, F4–F6.
 
 ## 1. Visão
 
@@ -64,37 +64,36 @@ Mercados · Lista de compras · Configurações.
 
 ```
 foto (drag-and-drop / colar / upload do celular)
-  │
-  ├─[1] QR legível na imagem? ──sim──► URL NFC-e → chave de acesso (44 díg.)
-  │        │                            │
-  │        │                            ├─ chave já existe no banco? → avisa duplicata
-  │        │                            └─ consulta SEFAZ-UF → itens exatos (EAN, nome, qtd, preço)
-  │        │                                  │ falha (captcha, timeout, layout, sem QR)
-  │        ▼                                  ▼
-  └─[2] LLM com visão (provedor configurável) ──► JSON estruturado (loja, data, itens, totais)
-  │
+  │  canvas no frontend: HEIC/WebP → PNG, reduz fotos gigantes
+  ▼
+[1] QR lido LOCALMENTE (gozxing, puro Go, sem IA, custo zero) → URL NFC-e + chave 44 díg.
+  │        ├─ chave já existe no banco? → avisa duplicata
+  │        └─ consulta SEFAZ pela URL do QR (HTTP puro, sem credenciais) → itens exatos (EAN)
+  │              │ falha (sem QR, captcha/Cloudflare, layout, timeout)
+  │              ▼
+  │        [2] AVISO + alternativas: abrir consulta no navegador (humano passa o desafio)
+  │            → colar HTML da página (parser local, sem IA)  OU  entrada manual
   ▼
 [3] Tela de revisão OBRIGATÓRIA: editar itens/qtd/preços, conferir soma vs total da nota,
-    sugerir categoria e produto, corrigir loja/data
+    sugestões de categoria/produto por IA (só texto, selo "IA"), corrigir loja/data
   │ confirmar
   ▼
 [4] SQLite (status confirmed) + aliases aprendem com as correções + analytics atualizados
 ```
 
 Notas de implementação:
-- **QR:** foto da nota inteira pode deixar o QR pequeno demais → modo "foto do QR" ou crop na UI.
-  O payload do QR contém a chave de acesso; a consulta pública da SEFAZ devolve HTML com a tabela
-  de itens (inclui EAN, que é ouro para normalizar produtos).
-- **SEFAZ:** layout e proteção variam por UF (algumas têm captcha/anti-bot). Parsers por estado
-  com goquery; guardar HTML/JSON bruto em `raw_extraction` para reprocessar sem nova foto.
-  Fazer um *spike* cedo com uma nota real de **Minas Gerais** (portal NFC-e da SEFAZ-MG) antes
-  de investir nos parsers.
-- **LLM:** prompt com schema rígido `{store:{name,cnpj}, purchased_at, items:[{name,qty,unit,
-  unit_price,total}], total, payment_method}`; temperatura 0; pedir também a chave de acesso se
-  legível. Custo por foto: ~US$ 0,001 no DeepSeek flash, ~US$ 0,005–0,01 no Gemini Flash pago,
-  US$ 0 no free tier do Gemini (ver §4.1).
-  **Privacidade:** a foto sai da máquina apenas nesse fallback — avisar na UI e permitir desligar.
-  Atenção: o free tier do Gemini usa os dados para melhoria dos produtos; o tier pago não.
+- **QR:** decoding local com gozxing (teste roundtrip com QR gerado no próprio teste).
+  Foto da nota inteira pode deixar o QR pequeno → pedir foto nítida do QR.
+- **SEFAZ-MG (spike 2026-12-14):** o host antigo `nfce.fazenda.mg.gov.br` tem HTTPS quebrado
+  (handshake failure em todas as variantes TLS) e redireciona (302) para
+  `https://portalsped.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml`, que responde 200.
+  A página tem componente Cloudflare → consulta automatizada pode cair em desafio; por isso
+  o fallback "abrir no navegador + colar HTML" existe e é gratuito. Parser cobre layout de
+  spans (#tabResult) e tabelas com cabeçalho; **validação com nota real pendente**.
+  HTML bruto salvo ao lado da foto para reprocessar/afinar o parser.
+- **IA (v0.3.0, decisão do usuário):** nenhuma IA lê fotos. O provedor configurado (Gemini por
+  padrão, com os créditos dele) é usado **só na classificação** — chamada de texto com os nomes
+  desconhecidos + categorias + produtos conhecidos. Extração por visão foi removida do código.
 - **Dedup:** `access_key UNIQUE`; sem chave, heurística (mesma loja + data + total) gera alerta.
 - **Valores:** sempre em centavos (INTEGER). Nada de float para dinheiro.
 - **Revisão nunca é pulada:** extração entra como `status='review'`; só vira `confirmed` com clique.
@@ -312,7 +311,7 @@ HAVING COUNT(*) >= 3;
 | **F0** | Scaffold Wails v2 espelhando a estrutura do Orby + schema/migrations + seed de categorias + **spike SEFAZ-MG com nota real** + teste de visão (DeepSeek/Gemini) com foto de cupom térmico | valida os riscos nº 1 e nº 2 cedo |
 | **F1** | Entrada manual de compra + catálogo (produtos/aliases/categorias/mercados) + dashboard mensal por categoria | app já útil sem IA |
 | **F2** | Extração por LLM (foto → JSON → revisão → confirmar) + import drag-and-drop/colar | o fluxo "foto da nota" funcionando |
-| **F3** | QR (gozxing) + consulta SEFAZ + parsers por UF + dedup por chave | extração grátis e exata quando possível |
+| **F3** | QR (gozxing) + consulta SEFAZ + parsers por UF + dedup por chave — **QR/SEFAZ-MG/colar HTML implementados na v0.3.0; parser aguarda nota real** | extração grátis e exata quando possível |
 | **F4** | Servidor LAN + página mobile + pareamento por QR/token | captura sem cabo/WhatsApp |
 | **F5** | Evolução de preços por produto + ranking de mercados | decisões de compra |
 | **F6** | Lista de compras + sugestões por frequência | fecha o ciclo |
