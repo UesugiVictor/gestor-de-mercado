@@ -80,8 +80,11 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 	}
 	if s := doc.Find(".txtTopo").First().Text(); strings.TrimSpace(s) != "" {
 		r.NomeLoja = strings.TrimSpace(s)
+	} else if s := doc.Find("thead h4 b, thead th b, h4 b").First().Text(); strings.TrimSpace(s) != "" {
+		// Layout MG real: nome da loja no <h4><b> do cabeçalho da primeira tabela.
+		r.NomeLoja = strings.TrimSpace(s)
 	} else {
-		// Layout MG real: o nome da loja é o elemento imediatamente anterior à linha "CNPJ:".
+		// Outros layouts: elemento imediatamente anterior à linha "CNPJ:".
 		linhaCNPJ := doc.Find("div,span,p,h1,h2,h3,h4,td").FilterFunction(func(_ int, s *goquery.Selection) bool {
 			return strings.HasPrefix(strings.TrimSpace(s.Text()), "CNPJ:")
 		}).First()
@@ -92,9 +95,39 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 	if m := reDataHora.FindStringSubmatch(html); m != nil {
 		r.Data = dataBRparaISO(m[1], m[2])
 	}
-	// O resumo fica no fim da página; as linhas de item também dizem "Valor total".
-	if ms := reValor.FindAllStringSubmatch(html, -1); len(ms) > 0 {
-		r.TotalCentavos = centavosBR(ms[len(ms)-1][1])
+	// Forma de pagamento: "04 - Cartão de Débito" etc.
+	doc.Find("div").FilterFunction(func(_ int, s *goquery.Selection) bool {
+		return regexp.MustCompile(`^\d{2} - `).MatchString(strings.TrimSpace(s.Text()))
+	}).First().Each(func(_ int, s *goquery.Selection) {
+		t := strings.ToLower(s.Text())
+		switch {
+		case strings.Contains(t, "débito") || strings.Contains(t, "debito"):
+			r.FormaPagamento = "débito"
+		case strings.Contains(t, "crédito") || strings.Contains(t, "credito"):
+			r.FormaPagamento = "crédito"
+		case strings.Contains(t, "dinheiro"):
+			r.FormaPagamento = "dinheiro"
+		case strings.Contains(t, "pix"):
+			r.FormaPagamento = "pix"
+		case strings.Contains(t, "vale"):
+			r.FormaPagamento = "vale"
+		}
+	})
+	// Total: no layout MG real o resumo é um par label<strong> → valor<strong> em divs
+	// irmãs; regex de texto livre falha porque as classes CSS ("col-lg-2") têm dígitos.
+	doc.Find("strong").FilterFunction(func(_ int, s *goquery.Selection) bool {
+		t := strings.TrimSpace(s.Text())
+		return strings.HasPrefix(t, "Valor total R$") || strings.HasPrefix(t, "Valor pago R$")
+	}).First().Each(func(_ int, s *goquery.Selection) {
+		if v := strings.TrimSpace(s.Parent().Next().Text()); v != "" {
+			r.TotalCentavos = centavosBR(v)
+		}
+	})
+	if r.TotalCentavos == 0 {
+		// Outros layouts: última ocorrência de "valor total/valor pago" no texto.
+		if ms := reValor.FindAllStringSubmatch(html, -1); len(ms) > 0 {
+			r.TotalCentavos = centavosBR(ms[len(ms)-1][1])
+		}
 	}
 
 	// Layout 1: #tabResult com spans (txtTit / Qtde. / UN: / Vl. Unit. / valor).

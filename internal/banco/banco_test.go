@@ -18,8 +18,8 @@ func TestAbrirAplicaMigrationsESeed(t *testing.T) {
 	if err := d.C.QueryRow("PRAGMA user_version").Scan(&versao); err != nil {
 		t.Fatal(err)
 	}
-	if versao != 3 {
-		t.Fatalf("user_version = %d, esperava 3", versao)
+	if versao != 4 {
+		t.Fatalf("user_version = %d, esperava 4", versao)
 	}
 	var categorias int
 	if err := d.C.QueryRow("SELECT COUNT(*) FROM categories").Scan(&categorias); err != nil {

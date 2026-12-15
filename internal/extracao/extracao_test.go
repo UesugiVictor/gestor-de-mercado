@@ -22,7 +22,7 @@ func TestClassificarGemini(t *testing.T) {
 	defer srv.Close()
 
 	g := &Gemini{Chave: "chave-teste", Modelo: "teste", HTTP: &http.Client{Transport: rewrite{srv.URL}}}
-	sug, err := g.Classificar(context.Background(), PedidoClassificacao{
+	sug, _, err := g.Classificar(context.Background(), PedidoClassificacao{
 		Categorias: []CategoriaRef{{ID: 1, Nome: "Hortifruti"}, {ID: 3, Nome: "Laticínios e Frios"}},
 		Produtos:   []ProdutoRef{{ID: 7, Nome: "Leite Integral 1L"}},
 		Itens:      []string{"BANANA PRATA KG", "LEIT INT PIRAC 1L"},
@@ -47,7 +47,7 @@ func TestClassificarOpenAICercas(t *testing.T) {
 	defer srv.Close()
 
 	o := &OpenAI{BaseURL: srv.URL, Chave: "chave-teste", Modelo: "deepseek-flash"}
-	sug, err := o.Classificar(context.Background(), PedidoClassificacao{Itens: []string{"SABAO OMO 1KG"}})
+	sug, _, err := o.Classificar(context.Background(), PedidoClassificacao{Itens: []string{"SABAO OMO 1KG"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,11 +58,11 @@ func TestClassificarOpenAICercas(t *testing.T) {
 
 func TestErroSemChave(t *testing.T) {
 	g := &Gemini{}
-	if _, err := g.Classificar(context.Background(), PedidoClassificacao{Itens: []string{"X"}}); err == nil {
+	if _, _, err := g.Classificar(context.Background(), PedidoClassificacao{Itens: []string{"X"}}); err == nil {
 		t.Fatal("esperava erro sem chave")
 	}
 	o := &OpenAI{Modelo: "x"}
-	if _, err := o.Classificar(context.Background(), PedidoClassificacao{Itens: []string{"X"}}); err == nil {
+	if _, _, err := o.Classificar(context.Background(), PedidoClassificacao{Itens: []string{"X"}}); err == nil {
 		t.Fatal("esperava erro sem chave")
 	}
 }

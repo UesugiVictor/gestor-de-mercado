@@ -38,8 +38,20 @@ type Sugestao struct {
 }
 
 type Classificador interface {
-	Classificar(ctx context.Context, pedido PedidoClassificacao) ([]Sugestao, error)
+	Classificar(ctx context.Context, pedido PedidoClassificacao) ([]Sugestao, Uso, error)
 }
+
+// Uso são os tokens que a API reportou — base do orçamento mensal.
+type Uso struct {
+	TokensEntrada int64 `json:"tokens_entrada"`
+	TokensSaida   int64 `json:"tokens_saida"`
+}
+
+// Tetos por chamada com folga: 60 nomes × ~45 tokens de JSON ≈ 2700 tokens de saída,
+// contra 8192 permitidos (~3×). Entrada típica ~4-5k tokens contra 1M de contexto.
+// Se ainda assim truncar, o finishReason MAX_TOKENS/length vira erro explícito na tela.
+const maxTokensSaida = 8192
+const maxNomesPorChamada = 60
 
 const promptClassificacao = `Você classifica itens de notas fiscais de supermercado brasileiras. Receberá um JSON com:
 - categorias: lista {id, nome} das categorias do usuário
@@ -85,13 +97,13 @@ func decodificarSugestoes(texto string) ([]Sugestao, error) {
 	return corpo.Sugestoes, nil
 }
 
-func (g *Gemini) Classificar(ctx context.Context, pedido PedidoClassificacao) ([]Sugestao, error) {
+func (g *Gemini) Classificar(ctx context.Context, pedido PedidoClassificacao) ([]Sugestao, Uso, error) {
 	if g.Chave == "" {
-		return nil, fmt.Errorf("configure a chave da API Gemini em Configurações")
+		return nil, Uso{}, fmt.Errorf("configure a chave da API Gemini em Configurações")
 	}
 	entrada, err := json.Marshal(pedido)
 	if err != nil {
-		return nil, err
+		return nil, Uso{}, err
 	}
 	corpo := map[string]any{
 		"contents": []any{map[string]any{
@@ -99,32 +111,33 @@ func (g *Gemini) Classificar(ctx context.Context, pedido PedidoClassificacao) ([
 		}},
 		"generationConfig": map[string]any{
 			"temperature":      0,
+			"maxOutputTokens":  maxTokensSaida,
 			"responseMimeType": "application/json",
 			"responseSchema":   esquemaClassificacao(),
 		},
 	}
 	dados, err := json.Marshal(corpo)
 	if err != nil {
-		return nil, err
+		return nil, Uso{}, err
 	}
 	url := "https://generativelanguage.googleapis.com/v1beta/models/" + g.modelo() + ":generateContent"
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(dados))
 	if err != nil {
-		return nil, err
+		return nil, Uso{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-goog-api-key", g.Chave)
 	resp, err := g.cliente().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("não consegui falar com o Gemini: %w", err)
+		return nil, Uso{}, fmt.Errorf("não consegui falar com o Gemini: %w", err)
 	}
 	defer resp.Body.Close()
 	bruto, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, err
+		return nil, Uso{}, err
 	}
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("Gemini respondeu %d: %s", resp.StatusCode, trecho(bruto))
+		return nil, Uso{}, fmt.Errorf("Gemini respondeu %d: %s", resp.StatusCode, trecho(bruto))
 	}
 	var estrutura struct {
 		Candidates []struct {
@@ -133,35 +146,46 @@ func (g *Gemini) Classificar(ctx context.Context, pedido PedidoClassificacao) ([
 					Text string `json:"text"`
 				} `json:"parts"`
 			} `json:"content"`
+			FinishReason string `json:"finishReason"`
 		} `json:"candidates"`
+		UsageMetadata struct {
+			PromptTokenCount     int64 `json:"promptTokenCount"`
+			CandidatesTokenCount int64 `json:"candidatesTokenCount"`
+		} `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(bruto, &estrutura); err != nil {
-		return nil, fmt.Errorf("resposta inesperada do Gemini: %w", err)
+		return nil, Uso{}, fmt.Errorf("resposta inesperada do Gemini: %w", err)
+	}
+	uso := Uso{TokensEntrada: estrutura.UsageMetadata.PromptTokenCount, TokensSaida: estrutura.UsageMetadata.CandidatesTokenCount}
+	if len(estrutura.Candidates) > 0 && estrutura.Candidates[0].FinishReason == "MAX_TOKENS" {
+		return nil, uso, fmt.Errorf("resposta truncada pelo teto de tokens (MAX_TOKENS)")
 	}
 	if len(estrutura.Candidates) == 0 || len(estrutura.Candidates[0].Content.Parts) == 0 {
-		return nil, fmt.Errorf("o Gemini não devolveu sugestões")
+		return nil, uso, fmt.Errorf("o Gemini não devolveu sugestões")
 	}
 	var texto string
 	for _, p := range estrutura.Candidates[0].Content.Parts {
 		texto += p.Text
 	}
-	return decodificarSugestoes(texto)
+	sug, err := decodificarSugestoes(texto)
+	return sug, uso, err
 }
 
-func (o *OpenAI) Classificar(ctx context.Context, pedido PedidoClassificacao) ([]Sugestao, error) {
+func (o *OpenAI) Classificar(ctx context.Context, pedido PedidoClassificacao) ([]Sugestao, Uso, error) {
 	if o.Chave == "" {
-		return nil, fmt.Errorf("configure a chave da API em Configurações")
+		return nil, Uso{}, fmt.Errorf("configure a chave da API em Configurações")
 	}
 	if o.Modelo == "" {
-		return nil, fmt.Errorf("configure o modelo em Configurações")
+		return nil, Uso{}, fmt.Errorf("configure o modelo em Configurações")
 	}
 	entrada, err := json.Marshal(pedido)
 	if err != nil {
-		return nil, err
+		return nil, Uso{}, err
 	}
 	corpo := map[string]any{
 		"model":           o.Modelo,
 		"temperature":     0,
+		"max_tokens":      maxTokensSaida,
 		"response_format": map[string]any{"type": "json_object"},
 		"messages": []any{
 			map[string]any{"role": "system", "content": promptClassificacao},
@@ -170,40 +194,50 @@ func (o *OpenAI) Classificar(ctx context.Context, pedido PedidoClassificacao) ([
 	}
 	dados, err := json.Marshal(corpo)
 	if err != nil {
-		return nil, err
+		return nil, Uso{}, err
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", o.base()+"/chat/completions", bytes.NewReader(dados))
 	if err != nil {
-		return nil, err
+		return nil, Uso{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+o.Chave)
 	resp, err := o.cliente().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("não consegui falar com a API: %w", err)
+		return nil, Uso{}, fmt.Errorf("não consegui falar com a API: %w", err)
 	}
 	defer resp.Body.Close()
 	bruto, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, err
+		return nil, Uso{}, err
 	}
 	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("a API respondeu %d: %s", resp.StatusCode, trecho(bruto))
+		return nil, Uso{}, fmt.Errorf("a API respondeu %d: %s", resp.StatusCode, trecho(bruto))
 	}
 	var estrutura struct {
 		Choices []struct {
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int64 `json:"prompt_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(bruto, &estrutura); err != nil {
-		return nil, fmt.Errorf("resposta inesperada da API: %w", err)
+		return nil, Uso{}, fmt.Errorf("resposta inesperada da API: %w", err)
+	}
+	uso := Uso{TokensEntrada: estrutura.Usage.PromptTokens, TokensSaida: estrutura.Usage.CompletionTokens}
+	if len(estrutura.Choices) > 0 && estrutura.Choices[0].FinishReason == "length" {
+		return nil, uso, fmt.Errorf("resposta truncada pelo teto de tokens (length)")
 	}
 	if len(estrutura.Choices) == 0 {
-		return nil, fmt.Errorf("a API não devolveu sugestões")
+		return nil, uso, fmt.Errorf("a API não devolveu sugestões")
 	}
-	return decodificarSugestoes(estrutura.Choices[0].Message.Content)
+	sug, err := decodificarSugestoes(estrutura.Choices[0].Message.Content)
+	return sug, uso, err
 }
 
 // SanitizarNomes normaliza para casar a resposta da IA com os itens (mesma regra dos aliases).

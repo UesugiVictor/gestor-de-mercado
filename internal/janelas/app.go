@@ -183,6 +183,7 @@ type Importacao struct {
 	Compra        *compras.Compra `json:"compra"`
 	PrecisaManual bool            `json:"precisa_manual"`
 	Aviso         string          `json:"aviso"`
+	AvisoIA       string          `json:"aviso_ia"`
 	URLConsulta   string          `json:"url_consulta"`
 	Chave         string          `json:"chave"`
 }
@@ -276,7 +277,7 @@ func (a *App) consultarSEFAZ(url, chave, caminho string) (Importacao, error) {
 		}, nil
 	}
 	c := a.montarCompra(res, bruto, chave, caminho)
-	a.sugerirClassificacao(&c)
+	statusIA := a.sugerirClassificacao(&c)
 	id, err := a.comp.Criar(c)
 	if err != nil {
 		return Importacao{}, err
@@ -285,7 +286,7 @@ func (a *App) consultarSEFAZ(url, chave, caminho string) (Importacao, error) {
 	if err != nil {
 		return Importacao{}, err
 	}
-	return Importacao{Compra: &compra}, nil
+	return Importacao{Compra: &compra, AvisoIA: statusIA}, nil
 }
 
 // ImportarHTML processa o HTML da consulta SEFAZ colado pelo usuário (rota gratuita quando
@@ -301,7 +302,7 @@ func (a *App) ImportarHTML(html, chave, urlConsulta string) (Importacao, error) 
 		}
 	}
 	c := a.montarCompra(res, html, chave, "")
-	a.sugerirClassificacao(&c)
+	statusIA := a.sugerirClassificacao(&c)
 	id, err := a.comp.Criar(c)
 	if err != nil {
 		return Importacao{}, err
@@ -310,7 +311,7 @@ func (a *App) ImportarHTML(html, chave, urlConsulta string) (Importacao, error) 
 	if err != nil {
 		return Importacao{}, err
 	}
-	return Importacao{Compra: &compra}, nil
+	return Importacao{Compra: &compra, AvisoIA: statusIA}, nil
 }
 
 // AbrirConsulta abre a URL da NFC-e no navegador padrão do usuário.
@@ -355,13 +356,22 @@ func (a *App) montarCompra(res extracao.Resultado, bruto, chave, caminho string)
 	return c
 }
 
-// sugerirClassificacao pede à IA (só texto, sem foto) categoria e produto para os itens
-// desconhecidos. É sugestão: vai marcada para a revisão e só vira aprendizado ao confirmar.
-// Se falhar, a importação segue sem sugestões — a extração já deu certo.
-func (a *App) sugerirClassificacao(c *compras.Compra) {
+// sugerirClassificacao é o ÚNICO ponto de chamada de IA do app: só texto, sem foto,
+// 1 chamada por importação, com tetos (60 nomes / 300 produtos / 8192 tokens de saída)
+// e portão de orçamento mensal. Devolve um status legível para a tela — nada falha em
+// silêncio. É sugestão: vai marcada para a revisão e só vira aprendizado ao confirmar.
+func (a *App) sugerirClassificacao(c *compras.Compra) string {
 	cl := a.classificador()
-	if cl == nil {
-		return
+	switch {
+	case cl == nil:
+		a.registrarStatusIA("sem chave", "")
+		return "IA não configurada: sem chave em Configurações."
+	case a.cfg.IADesligada:
+		a.registrarStatusIA("desligada", "")
+		return "IA desligada nas Configurações."
+	case !a.iaDentroDoOrcamento():
+		a.registrarStatusIA("orçamento atingido", "")
+		return "Orçamento de IA do mês atingido — sugestões pausadas até o mês seguinte."
 	}
 	var desconhecidos []string
 	for _, it := range c.Itens {
@@ -370,15 +380,21 @@ func (a *App) sugerirClassificacao(c *compras.Compra) {
 		}
 	}
 	if len(desconhecidos) == 0 {
-		return
+		return "Todos os itens já têm produto conhecido — nada a sugerir."
+	}
+	if len(desconhecidos) > 60 {
+		desconhecidos = desconhecidos[:60]
 	}
 	cats, err := a.cat.ListarCategorias()
 	if err != nil {
-		return
+		return "Erro ao ler categorias: " + err.Error()
 	}
 	prods, err := a.cat.ListarProdutos("")
 	if err != nil {
-		return
+		return "Erro ao ler produtos: " + err.Error()
+	}
+	if len(prods) > 300 {
+		prods = prods[:300]
 	}
 	pedido := extracao.PedidoClassificacao{Itens: desconhecidos}
 	catValidas := map[int64]bool{}
@@ -393,14 +409,28 @@ func (a *App) sugerirClassificacao(c *compras.Compra) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	sugestoes, err := cl.Classificar(ctx, pedido)
+	sugestoes, uso, err := cl.Classificar(ctx, pedido)
+	if uso.TokensEntrada > 0 || uso.TokensSaida > 0 {
+		a.registrarUsoIA(uso)
+	}
 	if err != nil {
-		return
+		a.registrarStatusIA("erro", err.Error())
+		return "Sugestões de IA falharam: " + err.Error()
 	}
 	porNome := map[string]extracao.Sugestao{}
 	for _, s := range sugestoes {
 		porNome[catalogo.Normalizar(s.Nome)] = s
 	}
+	//Fallback: se a IA devolveu uma sugestão por nome na mesma ordem, casa por posição
+	// (alguns modelos ecoam o nome canônico em vez do nome cru).
+	if len(sugestoes) == len(desconhecidos) {
+		for i, s := range sugestoes {
+			if _, ok := porNome[catalogo.Normalizar(s.Nome)]; !ok {
+				porNome[catalogo.Normalizar(desconhecidos[i])] = s
+			}
+		}
+	}
+	aplicadas := 0
 	for i := range c.Itens {
 		it := &c.Itens[i]
 		if it.ProdutoID != 0 {
@@ -414,12 +444,31 @@ func (a *App) sugerirClassificacao(c *compras.Compra) {
 		if s.ProdutoID > 0 && prodValidos[s.ProdutoID] {
 			it.ProdutoID = s.ProdutoID
 			it.SugestaoIA = true
+			aplicadas++
 		}
 		if s.CategoriaID > 0 && catValidas[s.CategoriaID] && it.CategoriaID == 0 {
 			it.CategoriaID = s.CategoriaID
 			it.SugestaoIA = true
+			aplicadas++
 		}
 	}
+	if aplicadas == 0 {
+		a.registrarStatusIA("sem casamento", "")
+		return "A IA respondeu, mas nenhuma sugestão casou com os itens desta nota."
+	}
+	a.registrarStatusIA(fmt.Sprintf("%d sugestões aplicadas", aplicadas), "")
+	return fmt.Sprintf("%d sugestão(ões) de categoria/produto aplicadas — selo IA na revisão.", aplicadas)
+}
+
+// SugerirAgora re-roda a classificação numa compra já salva (ex.: importada antes da IA
+// funcionar). Devolve a compra com sugestões NÃO persistidas: o usuário revisa e salva.
+func (a *App) SugerirAgora(id int64) (compras.Compra, string, error) {
+	c, err := a.comp.Obter(id)
+	if err != nil {
+		return compras.Compra{}, "", err
+	}
+	status := a.sugerirClassificacao(&c)
+	return c, status, nil
 }
 
 // ---- Catálogo ----
