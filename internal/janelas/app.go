@@ -460,15 +460,57 @@ func (a *App) sugerirClassificacao(c *compras.Compra) string {
 	return fmt.Sprintf("%d sugestão(ões) de categoria/produto aplicadas — selo IA na revisão.", aplicadas)
 }
 
-// SugerirAgora re-roda a classificação numa compra já salva (ex.: importada antes da IA
-// funcionar). Devolve a compra com sugestões NÃO persistidas: o usuário revisa e salva.
-func (a *App) SugerirAgora(id int64) (compras.Compra, string, error) {
+// ResultadoIA agrupa compra + status num struct único: o Wails v2 não serializa
+// retorno com 3 valores (struct, string, error) — virava null na tela.
+type ResultadoIA struct {
+	Compra compras.Compra `json:"compra"`
+	Status string         `json:"status"`
+}
+
+// SugerirAgora re-roda a classificação numa compra já salva com o modelo ATUAL das
+// Configurações (reavaliação: troca o modelo, aperta de novo). Sugestões de IA anteriores
+// são limpas antes; links feitos manualmente pelo usuário são preservados.
+// As sugestões novas NÃO são persistidas: o usuário revisa e salva.
+func (a *App) SugerirAgora(id int64) (ResultadoIA, error) {
 	c, err := a.comp.Obter(id)
 	if err != nil {
-		return compras.Compra{}, "", err
+		return ResultadoIA{}, err
+	}
+	for i := range c.Itens {
+		if c.Itens[i].SugestaoIA {
+			c.Itens[i].ProdutoID = 0
+			c.Itens[i].CategoriaID = 0
+			c.Itens[i].SugestaoIA = false
+		}
 	}
 	status := a.sugerirClassificacao(&c)
-	return c, status, nil
+	return ResultadoIA{Compra: c, Status: status}, nil
+}
+
+// ReprocessarNota re-extrai a compra do HTML bruto salvo (raw_extraction) com o parser
+// atual — conserta compras importadas por versões antigas do parser sem reimportar.
+// Devolve rascunho para revisão; nada é persistido até o usuário salvar.
+func (a *App) ReprocessarNota(id int64) (ResultadoIA, error) {
+	c, err := a.comp.Obter(id)
+	if err != nil {
+		return ResultadoIA{}, err
+	}
+	if c.ExtracaoBruta == "" {
+		return ResultadoIA{}, fmt.Errorf("esta compra não tem HTML/extração bruta salva para reprocessar")
+	}
+	res, err := extracao.ParsearHTML(c.ExtracaoBruta, "")
+	if err != nil {
+		return ResultadoIA{}, fmt.Errorf("não consegui reprocessar o HTML salvo: %w", err)
+	}
+	novo := a.montarCompra(res, c.ExtracaoBruta, c.ChaveAcesso, c.CaminhoImagem)
+	novo.ID = c.ID
+	novo.Status = c.Status
+	novo.Observacoes = c.Observacoes
+	if novo.Data == "" {
+		novo.Data = c.Data
+	}
+	status := a.sugerirClassificacao(&novo)
+	return ResultadoIA{Compra: novo, Status: "HTML reprocessado com o parser atual. " + status}, nil
 }
 
 // ---- Catálogo ----

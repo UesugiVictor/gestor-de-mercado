@@ -44,6 +44,17 @@ Em **Configurações** no app:
 
 Sem chave, o app funciona normalmente com entrada manual de compras.
 
+### Orçamento e limites de IA (v0.4.0)
+
+- A IA é usada **só para classificar/padronizar nomes** (texto): no máximo **1 chamada por
+  importação**, 60 nomes, 300 produtos e 8192 tokens de saída por chamada (~3× o pior caso).
+- **Orçamento mensal em US$** (padrão 2,00) com uso real registrado (tokens reportados pela API);
+  estourou → sugestões pausadas até o mês seguinte. Exibição em **US$ e R$** (cotação configurável;
+  a conta Google cobra em BRL na taxa dela + impostos — nosso número é estimativa de orçamento).
+- **Kill switch** "Desligar IA completamente" e painel de uso (chamadas/tokens/custo/último erro).
+- O status da IA aparece na revisão e em Configurações: **nada falha em silêncio**.
+- Botão **🤖 Sugerir com IA** re-roda a classificação numa compra já salva.
+
 ## Onde ficam os dados
 
 `~/Library/Application Support/GestorDeMercado/` — `dados.db` (SQLite), `config.json` (0600,

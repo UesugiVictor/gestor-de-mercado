@@ -1,6 +1,6 @@
 # Gestor de Mercado — Plano do App
 
-> Data: 2026-12-14 · Status: **v0.3.1** — F0–F2 + classificação por IA + QR local/SEFAZ-MG + rota da chave impressa + hardening da chave + exportação do banco. **Gemini só para raciocínio; nenhuma IA lê fotos.** Spike com nota real feito: SEFAZ-MG atrás de Cloudflare Turnstile; parser aguarda HTML pós-desafio. Próximas: F4–F6.
+> Data: 2026-12-14 · Status: **v0.4.0** — F0–F3 (QR local + SEFAZ-MG + chave impressa + colar HTML; parser validado com HTML real) + classificação por IA com **orçamento mensal, tetos por chamada e status visível** + hardening da chave + exportação do banco. **Gemini só para raciocínio; nenhuma IA lê fotos.** Próximas: F4–F6.
 
 ## 1. Visão
 
@@ -151,6 +151,16 @@ Cascata para classificar cada item:
    revisão; ids são validados contra o catálogo; ao confirmar, o selo some e o alias é aprendido.
    Se a chamada falhar, a importação segue sem sugestões.
 4. **Manual** na revisão → cria alias + define categoria do produto → **aprende para sempre**.
+
+**Orçamento de IA (v0.4.0):** único ponto de chamada = classificação (texto). Tetos: 1 chamada por
+importação, 60 nomes, 300 produtos, 8192 tokens de saída (~3× o pior caso); truncamento
+(MAX_TOKENS/length) vira erro explícito. Uso real (tokens reportados pela API × preço por token)
+registrado em `ia_uso` por mês; orçamento mensal em US$ (padrão 2,00) com portão: estourou →
+sugestões pausadas até o mês seguinte. Exibição em US$ **e** R$ (cotação configurável, só estimativa —
+a conta Google cobra em BRL na taxa dela + impostos). Kill switch "Desligar IA completamente".
+Status da última tentativa (`ia_status`) aparece na revisão e em Configurações — nada falha em
+silêncio. Botão "🤖 Sugerir com IA" re-roda a classificação em compra já salva (sugestões não
+persistidas até o usuário confirmar).
 
 Categorias seed (editáveis, com cor/ícone):
 Hortifruti · Carnes e Peixes · Laticínios e Frios · Mercearia e Grãos · Padaria · Bebidas ·

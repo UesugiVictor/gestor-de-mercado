@@ -38,6 +38,67 @@ func TestPortaoDeOrcamento(t *testing.T) {
 	}
 }
 
+const fixtureHTMLSalvo = `<html><body>
+<table><thead><tr><th><h4><b>SUPERMERCADOS BH COM. DE ALIMENTOS S.A</b></h4></th></tr></thead>
+<tbody><tr><td>CNPJ: 04641376047604</td></tr></tbody></table>
+<table><tbody>
+<tr><td>PAP HIG SUPRA 30M (Código: 3474808)</td><td>Qtde total de ítens: 1.000</td><td>UN: PT</td><td>Valor total R$: R$ 19,90</td></tr>
+</tbody></table>
+<div class="row"><div><strong>Valor total R$</strong></div><div><strong>19.90</strong></div></div>
+<div id="pag"><strong>04 - Cartão de Débito</strong></div>
+</body></html>`
+
+func TestReprocessarNotaConsertaParserAntigo(t *testing.T) {
+	app := novoAppTeste(t)
+	// Compra "antiga": sem mercado/pagamento e unidade errada, mas com HTML bruto salvo.
+	id, err := app.comp.Criar(compras.Compra{
+		Data: "2026-12-10T18:37", Origem: "qrcode", Status: "confirmed",
+		ExtracaoBruta: fixtureHTMLSalvo, TotalCentavos: 1990,
+		Itens: []compras.Item{{NomeBruto: "PAP HIG SUPRA 30M", Quantidade: 1, Unidade: "un", PrecoUnitarioCentavos: 1990, TotalCentavos: 1990}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := app.ReprocessarNota(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Compra.ID != id {
+		t.Fatalf("reprocessamento perdeu o ID: %d", r.Compra.ID)
+	}
+	if r.Compra.MercadoID == 0 {
+		t.Fatal("mercado não foi recuperado do HTML")
+	}
+	if r.Compra.FormaPagamento != "débito" {
+		t.Fatalf("pagamento = %q", r.Compra.FormaPagamento)
+	}
+	if len(r.Compra.Itens) != 1 || r.Compra.Itens[0].Unidade != "pt" {
+		t.Fatalf("unidade não corrigida: %+v", r.Compra.Itens)
+	}
+	// Nada persistido até o usuário salvar: o banco ainda tem a versão antiga.
+	antiga, _ := app.comp.Obter(id)
+	if antiga.Itens[0].Unidade != "un" || antiga.MercadoID != 0 {
+		t.Fatal("reprocessamento persistiu sem revisão")
+	}
+}
+
+func TestSugerirAgoraRetornoUnico(t *testing.T) {
+	app := novoAppTeste(t)
+	id, err := app.comp.Criar(compras.Compra{Data: "2026-12-10T18:37", Origem: "manual", TotalCentavos: 100,
+		Itens: []compras.Item{{NomeBruto: "ITEM X", Quantidade: 1, TotalCentavos: 100}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Sem chave: precisa devolver struct com status legível (nunca null na tela).
+	r, err := app.SugerirAgora(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Status == "" || r.Compra.ID != id {
+		t.Fatalf("retorno inválido: %+v", r)
+	}
+}
+
 func TestStatusIAVisivel(t *testing.T) {
 	app := novoAppTeste(t)
 	// Sem chave: o status precisa dizer o motivo, nunca falhar em silêncio.

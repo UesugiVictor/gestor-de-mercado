@@ -175,14 +175,14 @@ func (s *Servico) Criar(c Compra) (int64, error) {
 
 const consultaCompra = `SELECT p.id, COALESCE(p.store_id,0), COALESCE(s.name,''), p.purchased_at,
 	p.total_cents, p.discount_cents, COALESCE(p.payment_method,''), COALESCE(p.access_key,''),
-	p.source, p.status, COALESCE(p.receipt_image_path,''), COALESCE(p.notes,'')
+	p.source, p.status, COALESCE(p.receipt_image_path,''), COALESCE(p.raw_extraction,''), COALESCE(p.notes,'')
 	FROM purchases p LEFT JOIN stores s ON s.id = p.store_id`
 
 func (s *Servico) Obter(id int64) (Compra, error) {
 	var c Compra
 	err := s.C.QueryRow(consultaCompra+" WHERE p.id=?", id).Scan(
 		&c.ID, &c.MercadoID, &c.MercadoNome, &c.Data, &c.TotalCentavos, &c.DescontoCentavos,
-		&c.FormaPagamento, &c.ChaveAcesso, &c.Origem, &c.Status, &c.CaminhoImagem, &c.Observacoes)
+		&c.FormaPagamento, &c.ChaveAcesso, &c.Origem, &c.Status, &c.CaminhoImagem, &c.ExtracaoBruta, &c.Observacoes)
 	if err != nil {
 		return c, err
 	}
