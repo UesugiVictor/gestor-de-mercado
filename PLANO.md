@@ -1,6 +1,6 @@
 # Gestor de Mercado — Plano do App
 
-> Data: 2026-12-14 · Status: **v0.3.0** — F0–F2 + classificação por IA + QR local/SEFAZ-MG (F3 parcial) + hardening da chave + exportação do banco. **Gemini só para raciocínio (classificação); nenhuma IA lê fotos** (decisão do usuário). Próximas: validar parser SEFAZ com nota real, F4–F6.
+> Data: 2026-12-14 · Status: **v0.3.1** — F0–F2 + classificação por IA + QR local/SEFAZ-MG + rota da chave impressa + hardening da chave + exportação do banco. **Gemini só para raciocínio; nenhuma IA lê fotos.** Spike com nota real feito: SEFAZ-MG atrás de Cloudflare Turnstile; parser aguarda HTML pós-desafio. Próximas: F4–F6.
 
 ## 1. Visão
 
@@ -83,13 +83,19 @@ foto (drag-and-drop / colar / upload do celular)
 
 Notas de implementação:
 - **QR:** decoding local com gozxing (teste roundtrip com QR gerado no próprio teste).
-  Foto da nota inteira pode deixar o QR pequeno → pedir foto nítida do QR.
+  **Limitação medida com nota real (2026-12-14):** foto borrada/com vinco/perspectiva não decodifica
+  nem com crop, upscale, stretch de contraste, unsharp mask e os dois binarizadores. Foto nítida
+  do QR funciona; por isso existem as rotas alternativas (chave impressa, colar HTML, manual).
+- **Chave impressa (v0.3.1):** toda NFC-e imprime a chave de 44 dígitos; `ImportarPorChave`
+  consulta a SEFAZ por ela sem precisar ler o QR (botão 🔑 e opção no modal de falha).
 - **SEFAZ-MG (spike 2026-12-14):** o host antigo `nfce.fazenda.mg.gov.br` tem HTTPS quebrado
   (handshake failure em todas as variantes TLS) e redireciona (302) para
   `https://portalsped.fazenda.mg.gov.br/portalnfce/sistema/qrcode.xhtml`, que responde 200.
   A página tem componente Cloudflare → consulta automatizada pode cair em desafio; por isso
-  o fallback "abrir no navegador + colar HTML" existe e é gratuito. Parser cobre layout de
-  spans (#tabResult) e tabelas com cabeçalho; **validação com nota real pendente**.
+  o fallback "abrir no navegador + colar HTML" existe e é gratuito. **Confirmado com chave real
+  (2026-12-14):** mesmo com chave válida e UA de navegador, a resposta é o desafio Turnstile
+  (`cf-turnstile` + `challenges.cloudflare.com`), sem dados — HTTP puro não passa. Parser cobre
+  layout de spans (#tabResult) e tabelas com cabeçalho; **validação com HTML pós-desafio pendente**.
   HTML bruto salvo ao lado da foto para reprocessar/afinar o parser.
 - **IA (v0.3.0, decisão do usuário):** nenhuma IA lê fotos. O provedor configurado (Gemini por
   padrão, com os créditos dele) é usado **só na classificação** — chamada de texto com os nomes

@@ -76,6 +76,56 @@ func TestParsearHTMLSemItens(t *testing.T) {
 	}
 }
 
+// Layout real da SEFAZ-MG observado no screenshot da consulta pós-desafio (2026-12-14):
+// linhas sem cabeçalho, quantidade com ponto decimal de 3 casas, loja antes da linha CNPJ.
+const fixtureMGReal = `<html><body>
+<div>SUPERMERCADOS BH COM. DE ALIMENTOS S.A</div>
+<div>CNPJ: 04641376047604 -, Inscrição Estadual: 0053854481004</div>
+<table>
+<tr><td>PAP HIG SUPRA 30M (Código: 3474808)</td><td>Qtde total de ítens: 1.000</td><td>UN: PT</td><td>Valor total R$: R$ 19,90</td></tr>
+<tr><td>MELANCIA BABY (Código: 809092)</td><td>Qtde total de ítens: 2.035</td><td>UN: kg</td><td>Valor total R$: R$ 20,31</td></tr>
+<tr><td>LTE L V BH SEMI DESN (Código: 3484319)</td><td>Qtde total de ítens: 6.000</td><td>UN: TP</td><td>Valor total R$: R$ 34,08</td></tr>
+</table>
+<div>Valor total R$: R$ 74,29</div>
+</body></html>`
+
+func TestParsearHTMLLayoutMGReal(t *testing.T) {
+	r, err := ParsearHTML(fixtureMGReal, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.NomeLoja != "SUPERMERCADOS BH COM. DE ALIMENTOS S.A" {
+		t.Fatalf("loja errada: %q", r.NomeLoja)
+	}
+	if len(r.Itens) != 3 {
+		t.Fatalf("itens = %d, esperava 3", len(r.Itens))
+	}
+	if r.Itens[0].Nome != "PAP HIG SUPRA 30M" || r.Itens[0].Quantidade != 1 || r.Itens[0].Unidade != "pt" || r.Itens[0].TotalCentavos != 1990 {
+		t.Fatalf("item 0: %+v", r.Itens[0])
+	}
+	if r.Itens[1].Quantidade != 2.035 || r.Itens[1].Unidade != "kg" || r.Itens[1].TotalCentavos != 2031 {
+		t.Fatalf("item pesado: %+v", r.Itens[1])
+	}
+	if r.Itens[1].PrecoUnitarioCentavos != 998 { // 2031 / 2.035 ≈ 998,03
+		t.Fatalf("preço unit derivado: %d", r.Itens[1].PrecoUnitarioCentavos)
+	}
+	if r.Itens[2].Quantidade != 6 || r.Itens[2].TotalCentavos != 3408 {
+		t.Fatalf("item 2: %+v", r.Itens[2])
+	}
+	if r.TotalCentavos != 7429 { // resumo no fim, não o primeiro "Valor total" de linha
+		t.Fatalf("total = %d, esperava 7429", r.TotalCentavos)
+	}
+}
+
+func TestNumeroQtdPortal(t *testing.T) {
+	casos := map[string]float64{"1.000": 1, "6.000": 6, "2.035": 2.035, "0.520": 0.52, "3": 3, "1.234,5": 1234.5}
+	for s, esperado := range casos {
+		if v := numeroQtdPortal(s); v != esperado {
+			t.Errorf("numeroQtdPortal(%q) = %g, esperava %g", s, v, esperado)
+		}
+	}
+}
+
 func TestNormalizarChaveEURL(t *testing.T) {
 	k, err := NormalizarChave("3126 1204 6413 7604 7604 6500 5000 0119 4117 3835 2330")
 	if err != nil {

@@ -27,7 +27,10 @@ scripts/build.sh v0.1.0        # testes + vet + ícone + dist/Gestor de Mercado.
    no navegador do app (resolve HEIC do iPhone).
 2. **SEFAZ-MG** pela URL do QR (HTTP puro, sem credenciais): itens exatos com EAN.
 3. **Se não der dados** (sem QR, Cloudflare/captcha, layout): o app avisa e oferece
-   **abrir a consulta no navegador + colar o HTML** (parser local) ou **entrada manual**.
+   **abrir a consulta no navegador + colar o HTML** (parser local), **usar a chave de 44 dígitos
+   impressa na nota** (botão 🔑) ou **entrada manual**.
+   *Nota: a SEFAZ-MG exige desafio Cloudflare para consultas automatizadas (confirmado com nota
+   real); o caminho navegador + colar HTML é o que funciona sem IA.*
 4. **Gemini (ou outro provedor) só classifica**: sugestão de categoria/produto por texto,
    com selo "IA" na revisão. **Nenhuma IA lê suas fotos.**
 

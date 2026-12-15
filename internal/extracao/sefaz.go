@@ -80,12 +80,21 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 	}
 	if s := doc.Find(".txtTopo").First().Text(); strings.TrimSpace(s) != "" {
 		r.NomeLoja = strings.TrimSpace(s)
+	} else {
+		// Layout MG real: o nome da loja é o elemento imediatamente anterior à linha "CNPJ:".
+		linhaCNPJ := doc.Find("div,span,p,h1,h2,h3,h4,td").FilterFunction(func(_ int, s *goquery.Selection) bool {
+			return strings.HasPrefix(strings.TrimSpace(s.Text()), "CNPJ:")
+		}).First()
+		if linhaCNPJ.Length() > 0 {
+			r.NomeLoja = strings.TrimSpace(linhaCNPJ.Prev().Text())
+		}
 	}
 	if m := reDataHora.FindStringSubmatch(html); m != nil {
 		r.Data = dataBRparaISO(m[1], m[2])
 	}
-	if m := reValor.FindStringSubmatch(html); m != nil {
-		r.TotalCentavos = centavosBR(m[1])
+	// O resumo fica no fim da página; as linhas de item também dizem "Valor total".
+	if ms := reValor.FindAllStringSubmatch(html, -1); len(ms) > 0 {
+		r.TotalCentavos = centavosBR(ms[len(ms)-1][1])
 	}
 
 	// Layout 1: #tabResult com spans (txtTit / Qtde. / UN: / Vl. Unit. / valor).
@@ -113,6 +122,46 @@ func ParsearHTML(html, origemURL string) (Resultado, error) {
 		}
 		r.Itens = append(r.Itens, it)
 	})
+
+	// Layout 3 (MG real, validado por screenshot de 2026-12-14): linhas sem cabeçalho,
+	// células "nome (Código: N)" | "Qtde total de ítens: X" | "UN: YY" | "Valor total R$: R$ Z".
+	// Quantidade usa PONTO decimal com 3 casas (1.000 = 1; 2.035 = 2,035 kg).
+	if len(r.Itens) == 0 {
+		doc.Find("tr,div,li").FilterFunction(func(_ int, s *goquery.Selection) bool {
+			if !strings.Contains(s.Text(), "Qtde total de ítens:") && !strings.Contains(s.Text(), "Qtde total de itens:") {
+				return false
+			}
+			// só o contêiner mais interno da linha (sem outra linha dentro)
+			return s.Find("tr,div,li").FilterFunction(func(_ int, t *goquery.Selection) bool {
+				return strings.Contains(t.Text(), "Qtde total de ítens:") || strings.Contains(t.Text(), "Qtde total de itens:")
+			}).Length() == 0
+		}).Each(func(_ int, linha *goquery.Selection) {
+			it := ItemExtraido{Unidade: "un", Quantidade: 1}
+			celulas := linha.Children()
+			if celulas.Length() == 0 {
+				celulas = linha.Find("td,span,div")
+			}
+			celulas.Each(func(i int, c *goquery.Selection) {
+				t := strings.TrimSpace(c.Text())
+				switch {
+				case regexp.MustCompile(`(?i)^Qtde total de [íi]tens:\s*([\d.,]+)$`).MatchString(t):
+					m := regexp.MustCompile(`(?i)^Qtde total de [íi]tens:\s*([\d.,]+)$`).FindStringSubmatch(t)
+					it.Quantidade = numeroQtdPortal(m[1])
+				case regexp.MustCompile(`(?i)^UN:\s*([A-Za-z]+)$`).MatchString(t):
+					m := regexp.MustCompile(`(?i)^UN:\s*([A-Za-z]+)$`).FindStringSubmatch(t)
+					it.Unidade = strings.ToLower(m[1])
+				case regexp.MustCompile(`(?i)^Valor total R\$:\s*R\$\s*([\d.,]+)$`).MatchString(t):
+					m := regexp.MustCompile(`(?i)^Valor total R\$:\s*R\$\s*([\d.,]+)$`).FindStringSubmatch(t)
+					it.TotalCentavos = centavosBR(m[1])
+				case i == 0 && t != "":
+					it.Nome = strings.TrimSpace(strings.Split(t, "(Código:")[0])
+				}
+			})
+			if it.Nome != "" {
+				r.Itens = append(r.Itens, it)
+			}
+		})
+	}
 
 	// Layout 2: tabela com cabeçalho (Descrição/Produto, Qtd, Un, Vl Unit, Total).
 	if len(r.Itens) == 0 {
@@ -204,6 +253,17 @@ func numeroBR(s string) float64 {
 
 func centavosBR(s string) int64 {
 	return int64(numeroBR(s)*100 + 0.5)
+}
+
+// numeroQtdPortal lê quantidades do portal: ponto com até 3 casas é decimal (1.000 = 1;
+// 2.035 = 2,035), diferente dos preços em formato BR (1.234,56).
+func numeroQtdPortal(s string) float64 {
+	s = strings.TrimSpace(s)
+	if !strings.Contains(s, ",") && regexp.MustCompile(`^\d+\.\d{1,3}$`).MatchString(s) {
+		v, _ := strconv.ParseFloat(s, 64)
+		return v
+	}
+	return numeroBR(s)
 }
 
 func dataBRparaISO(data, hora string) string {
