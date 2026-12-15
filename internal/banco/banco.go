@@ -1,0 +1,132 @@
+// Package banco cuida do SQLite: abre o arquivo, aplica as migrations embutidas e guarda o
+// formato em PRAGMA user_version. O dinheiro é sempre em centavos inteiros.
+package banco
+
+import (
+	"database/sql"
+	"embed"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+//go:embed migracoes
+var arquivosDeMigracao embed.FS
+
+type DB struct {
+	Path string
+	C    *sql.DB
+}
+
+// Abrir abre (ou cria) o banco e aplica as migrations que faltam, numa transação.
+func Abrir(caminho string) (*DB, error) {
+	if err := os.MkdirAll(filepath.Dir(caminho), 0700); err != nil {
+		return nil, err
+	}
+	c, err := sql.Open("sqlite", caminho)
+	if err != nil {
+		return nil, err
+	}
+	// Uma conexão só: app local, escritas serializadas, sem SQLITE_BUSY.
+	c.SetMaxOpenConns(1)
+	for _, pragma := range []string{
+		"PRAGMA journal_mode = WAL",
+		"PRAGMA foreign_keys = ON",
+		"PRAGMA busy_timeout = 5000",
+	} {
+		if _, err := c.Exec(pragma); err != nil {
+			c.Close()
+			return nil, fmt.Errorf("%s: %w", pragma, err)
+		}
+	}
+	d := &DB{Path: caminho, C: c}
+	if err := d.migrar(); err != nil {
+		c.Close()
+		return nil, err
+	}
+	// O banco guarda dados de compras: só o dono do computador lê.
+	if err := os.Chmod(caminho, 0600); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+func (d *DB) Fechar() error { return d.C.Close() }
+
+func passos() ([]string, error) {
+	nomes, err := fs.Glob(arquivosDeMigracao, "migracoes/*.sql")
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(nomes)
+	for i, nome := range nomes {
+		if !strings.HasPrefix(filepath.Base(nome), fmt.Sprintf("%03d_", i+1)) {
+			return nil, fmt.Errorf("migrations fora de ordem: esperava %03d_, achei %s", i+1, filepath.Base(nome))
+		}
+	}
+	return nomes, nil
+}
+
+func (d *DB) migrar() error {
+	nomes, err := passos()
+	if err != nil {
+		return err
+	}
+	var atual int
+	if err := d.C.QueryRow("PRAGMA user_version").Scan(&atual); err != nil {
+		return err
+	}
+	if atual > len(nomes) {
+		return fmt.Errorf("este banco foi criado por uma versão mais nova (formato %d; esta versão conhece até %d); nada foi alterado", atual, len(nomes))
+	}
+	if atual == len(nomes) {
+		return nil
+	}
+	var tabelas int
+	if err := d.C.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'").Scan(&tabelas); err != nil {
+		return err
+	}
+	if tabelas > 0 {
+		if err := d.backupAntesDeMigrar(); err != nil {
+			return fmt.Errorf("backup antes de migrar falhou: %w; nada foi alterado", err)
+		}
+	}
+	tx, err := d.C.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for i := atual; i < len(nomes); i++ {
+		conteudo, err := fs.ReadFile(arquivosDeMigracao, nomes[i])
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(string(conteudo)); err != nil {
+			return fmt.Errorf("migration %s falhou: %w; nada foi alterado", filepath.Base(nomes[i]), err)
+		}
+	}
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", len(nomes))); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (d *DB) backupAntesDeMigrar() error {
+	pasta := filepath.Join(filepath.Dir(d.Path), "backups")
+	if err := os.MkdirAll(pasta, 0700); err != nil {
+		return err
+	}
+	destino := filepath.Join(pasta, fmt.Sprintf("antes-de-migrar-%s.db", time.Now().Format("2006-01-02-150405")))
+	// VACUUM INTO gera uma cópia consistente mesmo com WAL ativo.
+	if _, err := d.C.Exec("VACUUM INTO ?", destino); err != nil {
+		return err
+	}
+	return nil
+}

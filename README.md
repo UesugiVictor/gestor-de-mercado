@@ -1,0 +1,46 @@
+# Gestor de Mercado
+
+Compras de mercado a partir da **foto da nota fiscal**: extração dos itens por IA (Gemini ou
+DeepSeek/Qwen/OpenAI via chave de API), revisão obrigatória, classificação por categorias que
+**aprende com suas correções** (dicionário de aliases), dashboards de gasto e histórico de preços.
+
+App desktop **Go + Wails v2 + SQLite** (puro Go, sem cgo no banco), frontend HTML/CSS/JS embutido
+(sem framework, sem build Node) — um executável fechado, no padrão do Orby. Plano completo em
+[PLANO.md](PLANO.md).
+
+## Rodar em desenvolvimento
+
+```sh
+go run ./cmd/gestor            # janela com os assets embutidos
+go run ./cmd/gestor -banco /tmp/teste.db   # banco alternativo para testes
+```
+
+## Gerar o .app
+
+```sh
+scripts/build.sh v0.1.0        # testes + vet + ícone + dist/Gestor de Mercado.app
+```
+
+## Configurar a IA
+
+Em **Configurações** no app:
+- **Gemini** (padrão): chave em [aistudio.google.com](https://aistudio.google.com); modelo
+  `gemini-flash-latest`. Tier pago/créditos não usa seus dados para treinamento.
+- **OpenAI-compatível**: DeepSeek (`https://api.deepseek.com`, modelo `deepseek-flash`),
+  Qwen/DashScope, OpenAI etc.
+
+Sem chave, o app funciona normalmente com entrada manual de compras.
+
+## Onde ficam os dados
+
+`~/Library/Application Support/GestorDeMercado/` — `dados.db` (SQLite), `config.json` (0600,
+contém a chave de API) e `notas/` (fotos originais). Backups automáticos antes de migrations em
+`backups/`.
+
+## Estado do roadmap (PLANO.md §8)
+
+- **F0–F2 implementados**: schema/migrations/seed, catálogo (mercados/categorias/produtos/aliases),
+  compra manual, importação de foto com IA + revisão + confirmação com aprendizado de aliases,
+  dashboard mensal por categoria, histórico de preços, estatísticas por mercado, configurações.
+- **Próximos**: F3 QR NFC-e + SEFAZ-MG (spike com nota real), F4 servidor LAN para upload pelo
+  celular, F5 ranking de mercados por produto, F6 lista de compras por frequência.

@@ -1,0 +1,344 @@
+# Gestor de Mercado — Plano do App
+
+> Data: 2026-12-14 · Status: planejamento fechado — decisões pendentes resolvidas (ver §10); pronto para F0
+
+## 1. Visão
+
+App desktop para registrar compras de mercado a partir da **foto da nota fiscal**, com
+classificação automática dos itens em categorias e análises de gasto e preço.
+Independente do app financeiro pessoal por ora (exportação CSV/JSON deixa a porta aberta).
+
+**Fluxo principal:**
+foto da nota → extração dos itens (QR NFC-e/SEFAZ, com fallback de IA) → tela de revisão →
+confirmação → dashboards, histórico de preços e lista de compras.
+
+Decisões tomadas:
+- **Integração:** app independente por ora.
+- **Extração:** QR Code da NFC-e (dados exatos da SEFAZ) + LLM com visão como fallback.
+- **Captura:** desktop Wails + servidor HTTP local opcional (upload pelo celular no mesmo Wi-Fi).
+- **Análises:** gastos por categoria/mês, evolução de preços, lista de compras, ranking de mercados.
+- **UF das notas:** Minas Gerais (spike SEFAZ-MG na F0).
+- **Nome:** Gestor de Mercado.
+- **Frontend:** HTML/CSS/JS puro embutido, seguindo o padrão do **Orby** (app financeiro do usuário, em `../Financas pessoais`) — sem framework JS, sem build Node.
+- **IA:** via API com chave própria (assinaturas de chat não cobrem API); app agnóstico de provedor (ver §4.1). **Padrão: Gemini Flash no tier pago** — o usuário tem créditos de API Gemini na conta (descoberto em 2026-12-14).
+
+## 2. Stack (verificada na máquina em 2026-12-14)
+
+| Camada | Escolha | Observação |
+|---|---|---|
+| Linguagem | Go 1.27.3 | já instalado |
+| Desktop | Wails **v2.17.1** | já instalado (em `GOPATH/bin`); v2 estável, não v3 alpha |
+| Banco | SQLite via `modernc.org/sqlite` | puro Go, sem cgo; WAL + foreign keys; arquivo único |
+| QR Code | `github.com/makiuchi-d/gozxing` | puro Go, decodifica QR da imagem |
+| HTML SEFAZ | `github.com/PuerkitoBio/goquery` | parsing da consulta NFC-e |
+| IA (fallback) | **Gemini Flash (padrão)** — créditos de API existentes; DeepSeek `deepseek-flash` como alternativa | adaptador Gemini nativo + OpenAI-compatível (DeepSeek/Qwen/OpenAI); comparativo em §4.1 |
+| Frontend | HTML/CSS/JS puro, sem framework e sem build Node | mesmo padrão do Orby (`internal/tela/dist` via `go:embed`); gráficos em CSS/canvas; reaproveitar paleta e tokens visuais do Orby |
+| Servidor LAN | `net/http` + página mobile via `go:embed` | mesmo binário, sem dependência nova |
+| Chave de API | Keychain do macOS (`zalando/go-keyring`) ou arquivo de config local | nunca no banco/export/git |
+
+Resultado: **um executável fechado** (frontend, página mobile e migrations embutidos via `go:embed`).
+Dados em `~/Library/Application Support/GestorDeMercado/` (`data.db` + `receipts/` com as fotos).
+
+O Orby já usa exatamente **Wails v2.17 + `modernc.org/sqlite`**, frontend vanilla embutido e modo
+servidor (`internal/servidor`, binário `orby-servidor`). Seguir a mesma estrutura e convenções:
+pacotes em português, migrations embutidas, assets sem etapa de build, vendor de dependências.
+
+## 3. Arquitetura
+
+```
+internal/
+  banco/      conexão SQLite, migrations embutidas (PRAGMA user_version) — padrão Orby
+  tela/       frontend vanilla: dist/index.html, style.css, js/ (go:embed all:dist) — padrão Orby
+  servidor/   servidor LAN + web/ de upload mobile (go:embed web) — padrão Orby
+  extracao/   qr.go · sefaz.go · llm.go · pipeline.go
+  catalogo/   stores, categories, products, product_aliases
+  compras/    importação, revisão, confirmação, dedup
+  analises/   queries dos dashboards
+  lista/      lista de compras + sugestões por frequência
+```
+
+Telas (SPA vanilla com sidebar, como o Orby): Dashboard · Compras · Revisão · Produtos ·
+Mercados · Lista de compras · Configurações.
+
+## 4. Pipeline de extração
+
+```
+foto (drag-and-drop / colar / upload do celular)
+  │
+  ├─[1] QR legível na imagem? ──sim──► URL NFC-e → chave de acesso (44 díg.)
+  │        │                            │
+  │        │                            ├─ chave já existe no banco? → avisa duplicata
+  │        │                            └─ consulta SEFAZ-UF → itens exatos (EAN, nome, qtd, preço)
+  │        │                                  │ falha (captcha, timeout, layout, sem QR)
+  │        ▼                                  ▼
+  └─[2] LLM com visão (provedor configurável) ──► JSON estruturado (loja, data, itens, totais)
+  │
+  ▼
+[3] Tela de revisão OBRIGATÓRIA: editar itens/qtd/preços, conferir soma vs total da nota,
+    sugerir categoria e produto, corrigir loja/data
+  │ confirmar
+  ▼
+[4] SQLite (status confirmed) + aliases aprendem com as correções + analytics atualizados
+```
+
+Notas de implementação:
+- **QR:** foto da nota inteira pode deixar o QR pequeno demais → modo "foto do QR" ou crop na UI.
+  O payload do QR contém a chave de acesso; a consulta pública da SEFAZ devolve HTML com a tabela
+  de itens (inclui EAN, que é ouro para normalizar produtos).
+- **SEFAZ:** layout e proteção variam por UF (algumas têm captcha/anti-bot). Parsers por estado
+  com goquery; guardar HTML/JSON bruto em `raw_extraction` para reprocessar sem nova foto.
+  Fazer um *spike* cedo com uma nota real de **Minas Gerais** (portal NFC-e da SEFAZ-MG) antes
+  de investir nos parsers.
+- **LLM:** prompt com schema rígido `{store:{name,cnpj}, purchased_at, items:[{name,qty,unit,
+  unit_price,total}], total, payment_method}`; temperatura 0; pedir também a chave de acesso se
+  legível. Custo por foto: ~US$ 0,001 no DeepSeek flash, ~US$ 0,005–0,01 no Gemini Flash pago,
+  US$ 0 no free tier do Gemini (ver §4.1).
+  **Privacidade:** a foto sai da máquina apenas nesse fallback — avisar na UI e permitir desligar.
+  Atenção: o free tier do Gemini usa os dados para melhoria dos produtos; o tier pago não.
+- **Dedup:** `access_key UNIQUE`; sem chave, heurística (mesma loja + data + total) gera alerta.
+- **Valores:** sempre em centavos (INTEGER). Nada de float para dinheiro.
+- **Revisão nunca é pulada:** extração entra como `status='review'`; só vira `confirmed` com clique.
+
+### 4.1 Provedores de IA (preços verificados em 2026-12-14)
+
+**Como funciona:** o app faz uma chamada HTTP à API do provedor com a foto (base64) + prompt com
+schema JSON, e recebe os itens estruturados. É pay-per-use por token — independente de assinaturas.
+
+**Assinaturas ≠ API:** ChatGPT Plus/Pro, Claude Pro/Max e Google AI Pro/Ultra dão acesso aos apps
+de chat (e ferramentas como Claude Code/Gemini CLI), **não incluem a API** — a API é cobrada à
+parte por token. Os logins OAuth de Gemini CLI/Qwen Code são presos a essas ferramentas e não
+devem ser reaproveitados no app. Mas todos os quatro provedores (Google, Anthropic, OpenAI,
+DeepSeek/Qwen) têm API, e o app aceita qualquer uma delas via configuração.
+
+| Provedor / modelo | Visão | Custo estimado por nota* | Observações |
+|---|---|---|---|
+| **DeepSeek `deepseek-flash`** (V4.1 Flash) | sim (desde 21/08/2026) | **~US$ 0,001** off-peak (~US$ 0,002 peak) | OpenAI-compatível; imagem ≤ 1024 tokens; input $0,15/M + output $0,60/M (off-peak, metade nos fins de semana); tem API de OCR dedicada a avaliar na F2 |
+| **Gemini Flash** (ex.: `gemini-3.8-flash`) | sim | **US$ 0 no free tier**; pago ~US$ 0,005–0,01 | free tier sem cartão, mas **usa dados p/ melhoria dos produtos** e tem limite diário por projeto (conferir no AI Studio); pago: $0,75/M input + $3,75/M output (promo até 31/12/2026, dobra em 01/01/2027); tier pago não usa dados |
+| OpenAI (modelos mini) | sim | centavos por foto | funciona via adaptador OpenAI-compatível; mais caro que DeepSeek |
+| Anthropic (Haiku) | sim | centavos por foto | adaptador nativo `/messages`; mais caro que DeepSeek |
+| Qwen-VL (Model Studio/DashScope) | sim | competitivo (não verificado hoje) | endpoint OpenAI-compatível; mesma chave serve outros modelos Qwen |
+
+*Estimativa: 1 foto (~1000–1600 tokens de imagem) + prompt (~300) + JSON de saída (~1000–1500 tokens).
+
+**Decisão de arquitetura:** interface `Extrator` com adaptadores:
+1. **OpenAI-compatível** (`base_url` + `model` + chave configuráveis) → cobre DeepSeek, Qwen, OpenAI e qualquer outro compatível;
+2. **Gemini nativo** (`generateContent` + `responseSchema`);
+3. **Anthropic nativo** (opcional, depois).
+
+**Padrão definido (2026-12-14):** **Gemini Flash no tier pago**, usando os créditos de API que o
+usuário já tem na conta — sem custo adicional, sem treinamento com os dados e sem os limites do
+free tier. DeepSeek `deepseek-flash` fica como alternativa configurável (~US$ 0,001/nota).
+Se os créditos forem de trial do Google Cloud, conferir a validade (créditos de trial expiram,
+tipicamente em 90 dias). A escolha fica em Configurações e não bloqueia a F0.
+
+Fontes: api-docs.deepseek.com/quick_start/pricing · api-docs.deepseek.com/guides/vision ·
+aistudio.google.com/docs/pricing · aistudio.google.com/docs/rate-limits ·
+support.claude.com/en/articles/9876003
+
+## 5. Classificação e aprendizado
+
+Cascata para classificar cada item:
+1. **Alias exato** do nome cru da nota (normalizado: maiúsculas, espaços colapsados) → produto.
+2. **EAN** (quando veio da SEFAZ) → produto.
+3. **LLM em lote** (1 chamada barata por nota) para nomes desconhecidos → categoria sugerida.
+4. **Manual** na revisão → cria alias + define categoria do produto → **aprende para sempre**.
+
+Categorias seed (editáveis, com cor/ícone):
+Hortifruti · Carnes e Peixes · Laticínios e Frios · Mercearia e Grãos · Padaria · Bebidas ·
+Limpeza · Higiene Pessoal · Pet · Bebê · Outros.
+
+O dicionário `products` + `product_aliases` é o coração do app: transforma
+"LEIT INT PIRAC 1L" e "LEITE PIRACANJUBA INTEGRAL 1000ML" no mesmo produto,
+habilitando histórico de preços e ranking entre mercados.
+
+## 6. Schema (SQLite)
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE stores (
+  id         INTEGER PRIMARY KEY,
+  name       TEXT NOT NULL,              -- nome como vem na nota
+  cnpj       TEXT UNIQUE,
+  nickname   TEXT,                       -- apelido ("mercado da esquina")
+  address    TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE categories (
+  id        INTEGER PRIMARY KEY,
+  name      TEXT NOT NULL UNIQUE,
+  color     TEXT NOT NULL DEFAULT '#64748b',
+  icon      TEXT,
+  parent_id INTEGER REFERENCES categories(id)   -- hierarquia opcional
+);
+
+CREATE TABLE products (
+  id             INTEGER PRIMARY KEY,
+  canonical_name TEXT NOT NULL,          -- "Leite Integral 1L"
+  category_id    INTEGER REFERENCES categories(id),
+  ean            TEXT UNIQUE,            -- código de barras (SEFAZ)
+  default_unit   TEXT NOT NULL DEFAULT 'un',  -- un | kg | L
+  created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE product_aliases (
+  id         INTEGER PRIMARY KEY,
+  alias      TEXT NOT NULL UNIQUE,       -- nome cru normalizado da nota
+  product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  source     TEXT NOT NULL DEFAULT 'manual'  -- manual | llm | sefaz
+);
+
+CREATE TABLE purchases (
+  id                 INTEGER PRIMARY KEY,
+  store_id           INTEGER REFERENCES stores(id),
+  purchased_at       TEXT NOT NULL,      -- ISO-8601 local, data/hora da nota
+  total_cents        INTEGER NOT NULL,
+  discount_cents     INTEGER NOT NULL DEFAULT 0,
+  payment_method     TEXT,
+  access_key         TEXT UNIQUE,        -- chave NFC-e (44 díg.) → dedup
+  source             TEXT NOT NULL CHECK (source IN ('qrcode','llm','manual')),
+  status             TEXT NOT NULL DEFAULT 'review' CHECK (status IN ('review','confirmed')),
+  receipt_image_path TEXT,
+  raw_extraction     TEXT,               -- JSON/HTML bruto p/ auditoria e reprocessamento
+  notes              TEXT,
+  created_at         TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE items (
+  id               INTEGER PRIMARY KEY,
+  purchase_id      INTEGER NOT NULL REFERENCES purchases(id) ON DELETE CASCADE,
+  product_id       INTEGER REFERENCES products(id),   -- NULL até normalizar
+  raw_name         TEXT NOT NULL,
+  quantity         REAL NOT NULL DEFAULT 1,            -- REAL p/ pesados (0,35 kg)
+  unit             TEXT NOT NULL DEFAULT 'un',         -- un | kg | g | L | ml
+  unit_price_cents INTEGER NOT NULL,
+  total_cents      INTEGER NOT NULL,
+  category_id      INTEGER REFERENCES categories(id)   -- override; senão herda do produto
+);
+CREATE INDEX idx_items_purchase ON items(purchase_id);
+CREATE INDEX idx_items_product  ON items(product_id);
+
+CREATE TABLE shopping_list_items (
+  id         INTEGER PRIMARY KEY,
+  product_id INTEGER REFERENCES products(id),
+  name       TEXT,                       -- item livre, sem produto cadastrado
+  quantity   REAL NOT NULL DEFAULT 1,
+  unit       TEXT NOT NULL DEFAULT 'un',
+  checked    INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE settings (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL                    -- sem segredos aqui (chave de API vai p/ Keychain)
+);
+```
+
+### Views de análise
+
+```sql
+-- gastos por categoria/mês (só compras confirmadas)
+CREATE VIEW v_monthly_category AS
+SELECT strftime('%Y-%m', p.purchased_at)              AS month,
+       COALESCE(i.category_id, pr.category_id)        AS category_id,
+       SUM(i.total_cents)                             AS total_cents
+FROM items i
+JOIN purchases p  ON p.id = i.purchase_id AND p.status = 'confirmed'
+LEFT JOIN products pr ON pr.id = i.product_id
+GROUP BY month, category_id;
+
+-- histórico de preços por produto/mercado, normalizado p/ unidade base (kg/L/un)
+CREATE VIEW v_price_history AS
+SELECT pr.id AS product_id, pr.canonical_name,
+       s.id  AS store_id,   s.name AS store_name,
+       p.purchased_at, i.unit_price_cents,
+       CASE i.unit WHEN 'g' THEN i.unit_price_cents * 1000.0
+                   WHEN 'ml' THEN i.unit_price_cents * 1000.0
+                   ELSE i.unit_price_cents * 1.0 END AS base_unit_price_cents,
+       CASE i.unit WHEN 'g' THEN 'kg' WHEN 'ml' THEN 'L' ELSE i.unit END AS base_unit
+FROM items i
+JOIN purchases p   ON p.id = i.purchase_id AND p.status = 'confirmed'
+JOIN products pr   ON pr.id = i.product_id
+LEFT JOIN stores s ON s.id = p.store_id;
+```
+
+- **Ranking de mercados:** sobre `v_price_history`, menor preço médio/recente por produto e
+  por categoria, com nº de observações (evitar concluir com 1 compra só).
+- **Sugestão de lista de compras:** por produto com ≥3 compras, intervalo médio entre compras
+  vs. dias desde a última; sugerir quando `dias_desde_ultima ≥ 0,8 × intervalo_médio`:
+
+```sql
+WITH datas AS (
+  SELECT DISTINCT i.product_id, p.purchased_at
+  FROM items i JOIN purchases p ON p.id = i.purchase_id AND p.status = 'confirmed'
+  WHERE i.product_id IS NOT NULL
+), intervalos AS (
+  SELECT product_id, purchased_at,
+         LAG(purchased_at) OVER (PARTITION BY product_id ORDER BY purchased_at) AS anterior
+  FROM datas
+)
+SELECT product_id,
+       AVG(julianday(purchased_at) - julianday(anterior)) AS intervalo_medio_dias,
+       julianday('now') - MAX(julianday(purchased_at))    AS dias_desde_ultima
+FROM intervalos
+GROUP BY product_id
+HAVING COUNT(*) >= 3;
+```
+
+## 7. Servidor LAN (captura pelo celular)
+
+- **Desligado por padrão**; toggle em Configurações. Porta fixa (ex.: 8787).
+- Pareamento: desktop mostra um QR com `http://<ip-local>:8787/?token=<aleatório>`;
+  o celular escaneia e abre a página de upload (embutida no binário via `go:embed`).
+- Token obrigatório em todo request; só rede local, **sem exposição à internet**.
+  (Token trafega em HTTP puro no Wi-Fi de casa — aceitável; documentar.)
+- Foto enviada cai na mesma fila de importação (`status='review'`); desktop mostra badge/notificação.
+- Mesmo binário, mesmo banco — nenhuma instalação extra no celular.
+- O Orby já tem esse padrão resolvido (`internal/servidor` + páginas web embarcadas, binário
+  `orby-servidor`) — reaproveitar a abordagem de pareamento, token e página mobile.
+
+## 8. Roadmap (cada fase é utilizável)
+
+| Fase | Entrega | Valor |
+|---|---|---|
+| **F0** | Scaffold Wails v2 espelhando a estrutura do Orby + schema/migrations + seed de categorias + **spike SEFAZ-MG com nota real** + teste de visão (DeepSeek/Gemini) com foto de cupom térmico | valida os riscos nº 1 e nº 2 cedo |
+| **F1** | Entrada manual de compra + catálogo (produtos/aliases/categorias/mercados) + dashboard mensal por categoria | app já útil sem IA |
+| **F2** | Extração por LLM (foto → JSON → revisão → confirmar) + import drag-and-drop/colar | o fluxo "foto da nota" funcionando |
+| **F3** | QR (gozxing) + consulta SEFAZ + parsers por UF + dedup por chave | extração grátis e exata quando possível |
+| **F4** | Servidor LAN + página mobile + pareamento por QR/token | captura sem cabo/WhatsApp |
+| **F5** | Evolução de preços por produto + ranking de mercados | decisões de compra |
+| **F6** | Lista de compras + sugestões por frequência | fecha o ciclo |
+
+Ordem F2 antes de F3 é proposital: o LLM funciona com qualquer nota imediatamente;
+parsers SEFAZ são a parte mais trabalhosa e dependente do estado. A arquitetura final
+continua sendo QR-primeiro com fallback de IA.
+
+Exportação CSV/JSON (compras + itens) entra na F1 — barato e mantém a ponte futura
+com o app financeiro.
+
+## 9. Riscos
+
+| Risco | Mitigação |
+|---|---|
+| SEFAZ com captcha/anti-bot em alguns estados | spike na F0 com nota real; fallback LLM sempre disponível; guardar bruto p/ reprocessar |
+| Foto ruim (papel térmico, QR pequeno, amassado) | revisão obrigatória; modo "foto do QR"; LLM lê até cupom amassado razoavelmente |
+| Nomes abreviados diferentes entre mercados | dicionário de aliases que aprende com cada correção; EAN quando disponível |
+| Privacidade/custo do LLM | foto só sai da máquina no fallback, com aviso e opção de desligar; modelo flash é barato |
+| Free tier do Gemini treina com os dados e tem limite diário por projeto | resolvido: tier pago com os créditos do usuário; DeepSeek flash como alternativa |
+| Visão do DeepSeek é recente (ago/2026); qualidade em cupom térmico não comprovada | spike na F0 com foto real; Gemini como plano B; avaliar API de OCR dedicada do DeepSeek |
+| Normalização de unidades (kg vs g, pack vs un) | unidades base kg/L/un na view de preços; revisão mostra unidade editável |
+| Wails v3 (alpha) vs v2 | ficar no v2.17.1 já instalado |
+
+## 10. Decisões fechadas (2026-12-14)
+
+1. **UF:** Minas Gerais → spike do portal NFC-e da SEFAZ-MG na F0.
+2. **IA:** via API com chave própria (assinaturas de chat não cobrem API — ver §4.1). App
+   agnóstico de provedor: adaptador Gemini nativo + OpenAI-compatível (DeepSeek/Qwen/OpenAI) +
+   Anthropic opcional. **Padrão: Gemini Flash no tier pago com os créditos de API que o usuário
+   já possui** (descoberto em 2026-12-14); DeepSeek flash como alternativa. Escolha em Configurações.
+3. **Frontend:** vanilla HTML/CSS/JS embutido, padrão Orby (verificado em `../Financas pessoais`):
+   sem framework, sem Node, gráficos CSS, temas via `data-tema`, sidebar escura. Reaproveitar
+   tokens visuais (paleta `--bg-app: #262c38`, `--accent: #3b82f6` etc.).
+4. **Nome:** Gestor de Mercado (binário `gestor-de-mercado`).
