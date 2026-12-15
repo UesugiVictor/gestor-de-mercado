@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+
 	"gestor/internal/analises"
 	"gestor/internal/banco"
 	"gestor/internal/catalogo"
@@ -68,6 +70,11 @@ func (a *App) SalvarConfig(c config.Config) error {
 	if c.Provedor != "gemini" && c.Provedor != "openai" {
 		return fmt.Errorf("provedor inválido: use gemini ou openai")
 	}
+	if c.Provedor == "openai" {
+		if err := extracao.ValidarBaseURL(c.BaseURL); err != nil {
+			return err
+		}
+	}
 	if err := config.Salvar(a.pasta, c); err != nil {
 		return err
 	}
@@ -82,6 +89,26 @@ func (a *App) TestarConexao() error {
 		return extracao.TestarChaveOpenAI(ctx, a.cfg.BaseURL, a.cfg.ChaveAPI)
 	}
 	return extracao.TestarChaveGemini(ctx, a.cfg.ChaveAPI)
+}
+
+// ExportarBanco salva uma cópia consistente do banco (.db) onde o usuário escolher.
+// Devolve "" se o usuário cancelar o diálogo.
+func (a *App) ExportarBanco() (string, error) {
+	destino, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
+		Title:           "Exportar cópia do banco",
+		DefaultFilename: fmt.Sprintf("gestor-de-mercado-%s.db", time.Now().Format("2006-01-02")),
+		Filters:         []runtime.FileFilter{{DisplayName: "Banco SQLite (*.db)", Pattern: "*.db"}},
+	})
+	if err != nil {
+		return "", err
+	}
+	if destino == "" {
+		return "", nil
+	}
+	if err := a.db.CopiarPara(destino); err != nil {
+		return "", fmt.Errorf("não consegui exportar a cópia: %w", err)
+	}
+	return destino, nil
 }
 
 func (a *App) extrator() extracao.Extrator {

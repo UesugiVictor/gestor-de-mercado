@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -25,7 +26,27 @@ func (o *OpenAI) cliente() *http.Client {
 	if o.HTTP != nil {
 		return o.HTTP
 	}
-	return &http.Client{Timeout: 120 * time.Second}
+	return &http.Client{Timeout: 120 * time.Second, CheckRedirect: naoSeguirRedirect}
+}
+
+// ValidarBaseURL exige https para a chave não trafegar em texto puro.
+// http só é aceito em loopback (proxy local do próprio usuário).
+func ValidarBaseURL(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil // vazio = usa o padrão (https)
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("URL base inválida: %q", raw)
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	h := u.Hostname()
+	if u.Scheme == "http" && (h == "localhost" || h == "127.0.0.1" || h == "::1") {
+		return nil
+	}
+	return fmt.Errorf("a URL base precisa ser https (http só para localhost): %q", raw)
 }
 
 func (o *OpenAI) base() string {
@@ -42,6 +63,9 @@ func (o *OpenAI) Extrair(ctx context.Context, imagem []byte, mime string) (Resul
 	}
 	if o.Modelo == "" {
 		return Resultado{}, fmt.Errorf("configure o modelo (ex.: deepseek-flash) em Configurações")
+	}
+	if err := ValidarBaseURL(o.BaseURL); err != nil {
+		return Resultado{}, err
 	}
 	corpo := map[string]any{
 		"model":           o.Modelo,
@@ -100,6 +124,9 @@ func TestarChaveOpenAI(ctx context.Context, baseURL, chave string) error {
 	if chave == "" {
 		return fmt.Errorf("informe a chave da API")
 	}
+	if err := ValidarBaseURL(baseURL); err != nil {
+		return err
+	}
 	b := strings.TrimRight(baseURL, "/")
 	if b == "" {
 		b = "https://api.deepseek.com"
@@ -109,7 +136,7 @@ func TestarChaveOpenAI(ctx context.Context, baseURL, chave string) error {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+chave)
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	resp, err := (&http.Client{Timeout: 30 * time.Second, CheckRedirect: naoSeguirRedirect}).Do(req)
 	if err != nil {
 		return fmt.Errorf("não consegui falar com a API: %w", err)
 	}

@@ -49,5 +49,10 @@ func Salvar(pasta string, c Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(pasta, "config.json"), dados, 0600)
+	caminho := filepath.Join(pasta, "config.json")
+	if err := os.WriteFile(caminho, dados, 0600); err != nil {
+		return err
+	}
+	// WriteFile não muda a permissão de arquivo já existente: garante 0600 sempre.
+	return os.Chmod(caminho, 0600)
 }

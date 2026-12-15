@@ -1,6 +1,6 @@
 # Gestor de Mercado — Plano do App
 
-> Data: 2026-12-14 · Status: **F0–F2 implementadas (v0.1.0)** — app gera, testa e abre; ver README.md. Próximas: F3 (QR/SEFAZ-MG, precisa de nota real), F4–F6.
+> Data: 2026-12-14 · Status: **F0–F2 implementadas + classificação por IA (v0.2.0)** — app gera, testa e abre; ver README.md. Próximas: F3 (QR/SEFAZ-MG, precisa de nota real), F4–F6.
 
 ## 1. Visão
 
@@ -140,7 +140,11 @@ support.claude.com/en/articles/9876003
 Cascata para classificar cada item:
 1. **Alias exato** do nome cru da nota (normalizado: maiúsculas, espaços colapsados) → produto.
 2. **EAN** (quando veio da SEFAZ) → produto.
-3. **LLM em lote** (1 chamada barata por nota) para nomes desconhecidos → categoria sugerida.
+3. **LLM em lote** (1 chamada barata por nota, só texto) para nomes desconhecidos → categoria
+   sugerida **e casamento semântico com produto existente** (ex.: "LEITE PIRACANJUBA INT 1L" →
+   "Leite Integral 1L"). **Implementado na v0.2.0**: sugestões vão marcadas com selo "IA" na
+   revisão; ids são validados contra o catálogo; ao confirmar, o selo some e o alias é aprendido.
+   Se a chamada falhar, a importação segue sem sugestões.
 4. **Manual** na revisão → cria alias + define categoria do produto → **aprende para sempre**.
 
 Categorias seed (editáveis, com cor/ícone):
@@ -296,6 +300,8 @@ HAVING COUNT(*) >= 3;
   (Token trafega em HTTP puro no Wi-Fi de casa — aceitável; documentar.)
 - Foto enviada cai na mesma fila de importação (`status='review'`); desktop mostra badge/notificação.
 - Mesmo binário, mesmo banco — nenhuma instalação extra no celular.
+- **Segurança:** os endpoints de configuração (chave de API) NUNCA podem ser expostos no servidor
+  LAN — só a página de upload e a fila de importação. Exportações CSV/JSON também nunca incluem a chave.
 - O Orby já tem esse padrão resolvido (`internal/servidor` + páginas web embarcadas, binário
   `orby-servidor`) — reaproveitar a abordagem de pareamento, token e página mobile.
 

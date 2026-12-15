@@ -60,6 +60,22 @@ func Abrir(caminho string) (*DB, error) {
 
 func (d *DB) Fechar() error { return d.C.Close() }
 
+// CopiarPara gera uma cópia consistente do banco (VACUUM INTO), segura mesmo com o app em uso
+// e WAL ativo. A cópia não leva a chave de API (que vive em config.json, fora do banco).
+func (d *DB) CopiarPara(destino string) error {
+	if err := os.MkdirAll(filepath.Dir(destino), 0700); err != nil {
+		return err
+	}
+	// VACUUM INTO recusa destino existente; quem chama já confirmou a sobrescrita.
+	if err := os.Remove(destino); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if _, err := d.C.Exec("VACUUM INTO ?", destino); err != nil {
+		return err
+	}
+	return os.Chmod(destino, 0600)
+}
+
 func passos() ([]string, error) {
 	nomes, err := fs.Glob(arquivosDeMigracao, "migracoes/*.sql")
 	if err != nil {

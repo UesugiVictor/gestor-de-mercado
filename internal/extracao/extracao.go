@@ -7,9 +7,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
 	"strings"
 	"time"
 )
+
+// naoSeguirRedirect: APIs de IA não redirecionam. Seguir um redirect poderia repassar a chave
+// a outro host — o Go remove Authorization/Cookie automaticamente, mas NÃO headers customizados
+// como x-goog-api-key. Com ErrUseLastResponse, um 3xx vira erro e a chave não sai do destino original.
+func naoSeguirRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 type ItemExtraido struct {
 	Nome                  string  `json:"name"`

@@ -24,7 +24,7 @@ func (g *Gemini) cliente() *http.Client {
 	if g.HTTP != nil {
 		return g.HTTP
 	}
-	return &http.Client{Timeout: 120 * time.Second}
+	return &http.Client{Timeout: 120 * time.Second, CheckRedirect: naoSeguirRedirect}
 }
 
 func (g *Gemini) modelo() string {
@@ -145,7 +145,7 @@ func TestarChaveGemini(ctx context.Context, chave string) error {
 		return err
 	}
 	req.Header.Set("x-goog-api-key", chave)
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	resp, err := (&http.Client{Timeout: 30 * time.Second, CheckRedirect: naoSeguirRedirect}).Do(req)
 	if err != nil {
 		return fmt.Errorf("não consegui falar com o Gemini: %w", err)
 	}
