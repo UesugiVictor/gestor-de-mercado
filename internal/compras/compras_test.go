@@ -90,6 +90,31 @@ func TestDedupPorChave(t *testing.T) {
 	}
 }
 
+func TestSugestaoIALimpaAoConfirmar(t *testing.T) {
+	s, cat := montar(t)
+	produtoID, err := cat.SalvarProduto(catalogo.Produto{Nome: "Banana Prata (kg)", CategoriaID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.Criar(Compra{Data: "2026-12-14T10:00", Origem: "llm", Status: "review", TotalCentavos: 280,
+		Itens: []Item{{NomeBruto: "BANANA PRATA KG", ProdutoID: produtoID, Quantidade: 0.35, Unidade: "kg",
+			PrecoUnitarioCentavos: 800, TotalCentavos: 280, SugestaoIA: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Obter(id)
+	if err != nil || !c.Itens[0].SugestaoIA {
+		t.Fatalf("sugestão não persistiu: %+v %v", c.Itens, err)
+	}
+	if err := s.Confirmar(c); err != nil {
+		t.Fatal(err)
+	}
+	c2, _ := s.Obter(id)
+	if c2.Itens[0].SugestaoIA {
+		t.Fatal("sugestão deveria ser limpa ao confirmar")
+	}
+}
+
 func TestExcluirRemoveItens(t *testing.T) {
 	s, _ := montar(t)
 	id, err := s.Criar(Compra{Data: "2026-12-10T18:30", Origem: "manual", TotalCentavos: 100,

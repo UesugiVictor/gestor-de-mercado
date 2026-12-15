@@ -86,8 +86,8 @@ func sanitizar(r Resultado) Resultado {
 	return r
 }
 
-// decodificarJSON aceita o JSON puro ou cercado de ```json … ``` (alguns modelos insistem).
-func decodificarJSON(texto string) (Resultado, error) {
+// limparCercas remove ```json … ``` que alguns modelos insistem em devolver.
+func limparCercas(texto string) string {
 	texto = strings.TrimSpace(texto)
 	if strings.HasPrefix(texto, "```") {
 		texto = strings.TrimPrefix(texto, "```json")
@@ -97,6 +97,12 @@ func decodificarJSON(texto string) (Resultado, error) {
 		}
 		texto = strings.TrimSpace(texto)
 	}
+	return texto
+}
+
+// decodificarJSON aceita o JSON puro ou cercado de ```json … ```.
+func decodificarJSON(texto string) (Resultado, error) {
+	texto = limparCercas(texto)
 	var r Resultado
 	if err := json.Unmarshal([]byte(texto), &r); err != nil {
 		return r, fmt.Errorf("a resposta da IA não é o JSON esperado: %w", err)

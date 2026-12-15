@@ -79,6 +79,54 @@ func TestOpenAIExtrairComCercas(t *testing.T) {
 	}
 }
 
+func TestClassificarGemini(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"candidates": []any{map[string]any{
+				"content": map[string]any{"parts": []any{map[string]any{
+					"text": `{"sugestoes":[{"nome":"BANANA PRATA KG","categoria_id":1,"produto_id":0,"nome_produto":"Banana Prata (kg)"},{"nome":"LEIT INT PIRAC 1L","categoria_id":3,"produto_id":7,"nome_produto":""}]}`,
+				}}},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	g := &Gemini{Chave: "chave-teste", Modelo: "teste", HTTP: &http.Client{Transport: rewrite{srv.URL}}}
+	sug, err := g.Classificar(context.Background(), PedidoClassificacao{
+		Categorias: []CategoriaRef{{ID: 1, Nome: "Hortifruti"}, {ID: 3, Nome: "Laticínios e Frios"}},
+		Produtos:   []ProdutoRef{{ID: 7, Nome: "Leite Integral 1L"}},
+		Itens:      []string{"BANANA PRATA KG", "LEIT INT PIRAC 1L"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sug) != 2 || sug[0].CategoriaID != 1 || sug[1].ProdutoID != 7 {
+		t.Fatalf("sugestões erradas: %+v", sug)
+	}
+}
+
+func TestClassificarOpenAICercas(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"message": map[string]any{"content": "```json\n{\"sugestoes\":[{\"nome\":\"SABAO OMO 1KG\",\"categoria_id\":7,\"produto_id\":0,\"nome_produto\":\"Sabão Omo 1kg\"}]}\n```"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	o := &OpenAI{BaseURL: srv.URL, Chave: "chave-teste", Modelo: "deepseek-flash"}
+	sug, err := o.Classificar(context.Background(), PedidoClassificacao{Itens: []string{"SABAO OMO 1KG"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sug) != 1 || sug[0].CategoriaID != 7 {
+		t.Fatalf("sugestões erradas: %+v", sug)
+	}
+}
+
 func TestErroSemChave(t *testing.T) {
 	g := &Gemini{}
 	if _, err := g.Extrair(context.Background(), nil, "image/jpeg"); err == nil {

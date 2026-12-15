@@ -26,6 +26,7 @@ type Item struct {
 	CategoriaID           int64   `json:"categoria_id"`
 	CategoriaNome         string  `json:"categoria_nome"`
 	Cor                   string  `json:"cor"`
+	SugestaoIA            bool    `json:"sugestao_ia"` // sugestão não confirmada pelo usuário
 }
 
 type Compra struct {
@@ -160,9 +161,9 @@ func (s *Servico) Criar(c Compra) (int64, error) {
 			prod = i.ProdutoID
 		}
 		if _, err := tx.Exec(`INSERT INTO items
-			(purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents, category_id)
-			VALUES (?,?,?,?,?,?,?,?)`,
-			id, prod, i.NomeBruto, i.Quantidade, i.Unidade, i.PrecoUnitarioCentavos, i.TotalCentavos, cat); err != nil {
+			(purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents, category_id, sugestao_ia)
+			VALUES (?,?,?,?,?,?,?,?,?)`,
+			id, prod, i.NomeBruto, i.Quantidade, i.Unidade, i.PrecoUnitarioCentavos, i.TotalCentavos, cat, i.SugestaoIA); err != nil {
 			return 0, err
 		}
 	}
@@ -187,7 +188,7 @@ func (s *Servico) Obter(id int64) (Compra, error) {
 	}
 	rows, err := s.C.Query(`SELECT i.id, i.purchase_id, COALESCE(i.product_id,0), COALESCE(pr.canonical_name,''),
 		i.raw_name, i.quantity, i.unit, i.unit_price_cents, i.total_cents,
-		COALESCE(i.category_id, pr.category_id, 0), COALESCE(c.name,''), COALESCE(c.color,'')
+		COALESCE(i.category_id, pr.category_id, 0), COALESCE(c.name,''), COALESCE(c.color,''), i.sugestao_ia
 		FROM items i
 		LEFT JOIN products pr ON pr.id = i.product_id
 		LEFT JOIN categories c ON c.id = COALESCE(i.category_id, pr.category_id)
@@ -199,7 +200,7 @@ func (s *Servico) Obter(id int64) (Compra, error) {
 	for rows.Next() {
 		var i Item
 		if err := rows.Scan(&i.ID, &i.CompraID, &i.ProdutoID, &i.ProdutoNome, &i.NomeBruto, &i.Quantidade,
-			&i.Unidade, &i.PrecoUnitarioCentavos, &i.TotalCentavos, &i.CategoriaID, &i.CategoriaNome, &i.Cor); err != nil {
+			&i.Unidade, &i.PrecoUnitarioCentavos, &i.TotalCentavos, &i.CategoriaID, &i.CategoriaNome, &i.Cor, &i.SugestaoIA); err != nil {
 			return c, err
 		}
 		c.Itens = append(c.Itens, i)
@@ -276,9 +277,10 @@ func (s *Servico) Confirmar(c Compra) error {
 		if i.ProdutoID > 0 {
 			prod = i.ProdutoID
 		}
+		// sugestao_ia volta a 0: o usuário revisou e confirmou, não é mais sugestão.
 		if _, err := tx.Exec(`INSERT INTO items
-			(purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents, category_id)
-			VALUES (?,?,?,?,?,?,?,?)`,
+			(purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents, category_id, sugestao_ia)
+			VALUES (?,?,?,?,?,?,?,?,0)`,
 			c.ID, prod, i.NomeBruto, i.Quantidade, i.Unidade, i.PrecoUnitarioCentavos, i.TotalCentavos, cat); err != nil {
 			return err
 		}

@@ -1,6 +1,6 @@
 # Gestor de Mercado — Plano do App
 
-> Data: 2026-12-14 · Status: planejamento fechado — decisões pendentes resolvidas (ver §10); pronto para F0
+> Data: 2026-12-14 · Status: **F0–F2 implementadas (v0.1.0)** — app gera, testa e abre; ver README.md. Próximas: F3 (QR/SEFAZ-MG, precisa de nota real), F4–F6.
 
 ## 1. Visão
 

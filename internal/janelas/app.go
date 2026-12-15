@@ -223,11 +223,79 @@ func (a *App) ImportarFoto(b64, nomeArquivo string) (compras.Compra, error) {
 			TotalCentavos:         it.TotalCentavos,
 		})
 	}
+	a.sugerirClassificacao(&c)
 	id, err := a.comp.Criar(c)
 	if err != nil {
 		return compras.Compra{}, err
 	}
 	return a.comp.Obter(id)
+}
+
+// sugerirClassificacao pede à IA (só texto, sem foto) categoria e produto para os itens
+// desconhecidos. É sugestão: vai marcada para a revisão e só vira aprendizado ao confirmar.
+// Se falhar, a importação segue sem sugestões — a extração já deu certo.
+func (a *App) sugerirClassificacao(c *compras.Compra) {
+	cl, ok := a.extrator().(extracao.Classificador)
+	if !ok {
+		return
+	}
+	var desconhecidos []string
+	for _, it := range c.Itens {
+		if it.ProdutoID == 0 {
+			desconhecidos = append(desconhecidos, it.NomeBruto)
+		}
+	}
+	if len(desconhecidos) == 0 {
+		return
+	}
+	cats, err := a.cat.ListarCategorias()
+	if err != nil {
+		return
+	}
+	prods, err := a.cat.ListarProdutos("")
+	if err != nil {
+		return
+	}
+	pedido := extracao.PedidoClassificacao{Itens: desconhecidos}
+	catValidas := map[int64]bool{}
+	for _, ct := range cats {
+		pedido.Categorias = append(pedido.Categorias, extracao.CategoriaRef{ID: ct.ID, Nome: ct.Nome})
+		catValidas[ct.ID] = true
+	}
+	prodValidos := map[int64]bool{}
+	for _, p := range prods {
+		pedido.Produtos = append(pedido.Produtos, extracao.ProdutoRef{ID: p.ID, Nome: p.Nome})
+		prodValidos[p.ID] = true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	sugestoes, err := cl.Classificar(ctx, pedido)
+	if err != nil {
+		return
+	}
+	porNome := map[string]extracao.Sugestao{}
+	for _, s := range sugestoes {
+		porNome[catalogo.Normalizar(s.Nome)] = s
+	}
+	for i := range c.Itens {
+		it := &c.Itens[i]
+		if it.ProdutoID != 0 {
+			continue
+		}
+		s, ok := porNome[catalogo.Normalizar(it.NomeBruto)]
+		if !ok {
+			continue
+		}
+		// Só aceita ids que existem no catálogo: a IA não pode inventar produto/categoria.
+		if s.ProdutoID > 0 && prodValidos[s.ProdutoID] {
+			it.ProdutoID = s.ProdutoID
+			it.SugestaoIA = true
+		}
+		if s.CategoriaID > 0 && catValidas[s.CategoriaID] && it.CategoriaID == 0 {
+			it.CategoriaID = s.CategoriaID
+			it.SugestaoIA = true
+		}
+	}
 }
 
 // ---- Catálogo ----
