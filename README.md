@@ -39,10 +39,12 @@ contém a chave de API) e `notas/` (fotos originais). Backups automáticos antes
 
 ## Estado do roadmap (PLANO.md §8)
 
-- **F0–F2 implementados + classificação por IA (v0.2.0)**: schema/migrations/seed, catálogo
-  (mercados/categorias/produtos/aliases), compra manual, importação de foto com IA + revisão +
-  confirmação com aprendizado de aliases, **sugestão de categoria e produto por IA para itens
-  desconhecidos (selo "IA" na revisão)**, dashboard mensal por categoria, histórico de preços,
-  estatísticas por mercado, configurações.
+- **F0–F2 implementados + classificação por IA (v0.2.0) + hardening/exportação (v0.2.1)**:
+  schema/migrations/seed, catálogo (mercados/categorias/produtos/aliases), compra manual,
+  importação de foto com IA + revisão + confirmação com aprendizado de aliases,
+  **sugestão de categoria e produto por IA para itens desconhecidos (selo "IA" na revisão)**,
+  dashboard mensal por categoria, histórico de preços, estatísticas por mercado, configurações,
+  **exportação de cópia do banco (.db)** e proteção da chave de API (https obrigatório,
+  sem seguir redirects, config 0600).
 - **Próximos**: F3 QR NFC-e + SEFAZ-MG (spike com nota real), F4 servidor LAN para upload pelo
   celular, F5 ranking de mercados por produto, F6 lista de compras por frequência.

@@ -45,7 +45,7 @@ func (s *Servico) ListarCategorias() ([]Categoria, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var lista []Categoria
+	lista := []Categoria{}
 	for rows.Next() {
 		var c Categoria
 		if err := rows.Scan(&c.ID, &c.Nome, &c.Cor, &c.Icone); err != nil {
@@ -93,7 +93,7 @@ func (s *Servico) ListarMercados() ([]Mercado, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var lista []Mercado
+	lista := []Mercado{}
 	for rows.Next() {
 		var m Mercado
 		if err := rows.Scan(&m.ID, &m.Nome, &m.CNPJ, &m.Apelido); err != nil {
@@ -157,7 +157,7 @@ func (s *Servico) ListarProdutos(busca string) ([]Produto, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var lista []Produto
+	lista := []Produto{}
 	for rows.Next() {
 		var p Produto
 		if err := rows.Scan(&p.ID, &p.Nome, &p.CategoriaID, &p.CategoriaNome, &p.EAN, &p.Unidade); err != nil {
@@ -239,7 +239,7 @@ func (s *Servico) ListarAliases(produtoID int64) ([]string, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var lista []string
+	lista := []string{}
 	for rows.Next() {
 		var a string
 		if err := rows.Scan(&a); err != nil {

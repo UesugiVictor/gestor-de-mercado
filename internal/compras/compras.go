@@ -186,6 +186,7 @@ func (s *Servico) Obter(id int64) (Compra, error) {
 	if err != nil {
 		return c, err
 	}
+	c.Itens = []Item{}
 	rows, err := s.C.Query(`SELECT i.id, i.purchase_id, COALESCE(i.product_id,0), COALESCE(pr.canonical_name,''),
 		i.raw_name, i.quantity, i.unit, i.unit_price_cents, i.total_cents,
 		COALESCE(i.category_id, pr.category_id, 0), COALESCE(c.name,''), COALESCE(c.color,''), i.sugestao_ia
@@ -224,7 +225,7 @@ func (s *Servico) Listar(mes string) ([]Resumo, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var lista []Resumo
+	lista := []Resumo{}
 	for rows.Next() {
 		var r Resumo
 		if err := rows.Scan(&r.ID, &r.Data, &r.MercadoNome, &r.TotalCentavos, &r.Status, &r.Origem, &r.NumItens); err != nil {

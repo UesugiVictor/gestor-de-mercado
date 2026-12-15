@@ -1,6 +1,6 @@
 # Gestor de Mercado — Plano do App
 
-> Data: 2026-12-14 · Status: **F0–F2 implementadas + classificação por IA (v0.2.0)** — app gera, testa e abre; ver README.md. Próximas: F3 (QR/SEFAZ-MG, precisa de nota real), F4–F6.
+> Data: 2026-12-14 · Status: **F0–F2 + classificação por IA (v0.2.0) + hardening da chave e exportação do banco (v0.2.1)** — ver README.md. Próximas: F3 (QR/SEFAZ-MG, precisa de nota real), F4–F6.
 
 ## 1. Visão
 
@@ -322,7 +322,8 @@ parsers SEFAZ são a parte mais trabalhosa e dependente do estado. A arquitetura
 continua sendo QR-primeiro com fallback de IA.
 
 Exportação CSV/JSON (compras + itens) entra na F1 — barato e mantém a ponte futura
-com o app financeiro.
+com o app financeiro. **Exportação de cópia do banco (.db via VACUUM INTO, diálogo de salvar)
+implementada na v0.2.1** em Configurações; a cópia não inclui fotos nem a chave de API.
 
 ## 9. Riscos
 

@@ -48,7 +48,7 @@ func (s *Servico) Meses() ([]string, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var lista []string
+	lista := []string{}
 	for rows.Next() {
 		var m string
 		if err := rows.Scan(&m); err != nil {
@@ -60,7 +60,7 @@ func (s *Servico) Meses() ([]string, error) {
 }
 
 func (s *Servico) ResumoDoMes(mes string) (ResumoMes, error) {
-	r := ResumoMes{Mes: mes}
+	r := ResumoMes{Mes: mes, PorCategoria: []GastoCategoria{}, Ultimas: []compras.Resumo{}}
 	err := s.C.QueryRow(`SELECT COALESCE(SUM(total_cents),0), COUNT(*) FROM purchases
 		WHERE status='confirmed' AND strftime('%Y-%m', purchased_at)=?`, mes).
 		Scan(&r.TotalCentavos, &r.NumCompras)
@@ -106,7 +106,7 @@ func (s *Servico) ultimasDoMes(mes string, limite int) ([]compras.Resumo, error)
 		return nil, err
 	}
 	defer rows.Close()
-	var lista []compras.Resumo
+	lista := []compras.Resumo{}
 	for rows.Next() {
 		var r compras.Resumo
 		if err := rows.Scan(&r.ID, &r.Data, &r.MercadoNome, &r.TotalCentavos, &r.Status, &r.Origem, &r.NumItens); err != nil {
@@ -124,7 +124,7 @@ func (s *Servico) HistoricoPrecos(produtoID int64) ([]PontoPreco, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var lista []PontoPreco
+	lista := []PontoPreco{}
 	for rows.Next() {
 		var p PontoPreco
 		if err := rows.Scan(&p.Data, &p.MercadoNome, &p.PrecoBaseCentavos, &p.UnidadeBase, &p.PrecoUnitCentavos); err != nil {
@@ -144,7 +144,7 @@ func (s *Servico) RankingMercados() ([]EstatMercado, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var lista []EstatMercado
+	lista := []EstatMercado{}
 	for rows.Next() {
 		var e EstatMercado
 		if err := rows.Scan(&e.MercadoNome, &e.NumCompras, &e.TotalCentavos); err != nil {
