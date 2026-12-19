@@ -25,6 +25,38 @@ async function carregarConfig() {
     'Gestor de Mercado v' + await chamar('Versao') +
     ' — dados e fotos ficam só neste computador (Application Support/GestorDeMercado). ' +
     'A foto da nota nunca é enviada à IA: a leitura é QR local + SEFAZ; a IA só classifica nomes.';
+  await carregarCaptura();
+}
+
+// ---- Captura rápida no navegador ----
+async function carregarCaptura() {
+  const info = await chamar('ObterInfoCaptura');
+  estado.infoCaptura = info;
+  document.getElementById('cfg-captura-status').textContent = info.ativo
+    ? `Ativo em 127.0.0.1:${info.porta} — só este computador consegue enviar.`
+    : `Inativo: não consegui abrir a porta ${info.porta} (ocupada?). Feche o app que usa essa porta e reabra o Gestor.`;
+  document.getElementById('cfg-bookmarklet').href = info.bookmarklet;
+}
+
+async function copiarBookmarklet() {
+  const info = estado.infoCaptura || await chamar('ObterInfoCaptura');
+  try {
+    await navigator.clipboard.writeText(info.bookmarklet);
+    toast('Código copiado. Cole na URL de um favorito novo, ou arraste o botão azul para a barra de favoritos.', 'info', 8000);
+  } catch (e) {
+    toast('Não consegui copiar automaticamente — arraste o botão azul para a barra de favoritos.', 'erro', 8000);
+  }
+}
+
+async function gerarNovoToken() {
+  if (!await confirmar('Gerar um novo token invalida o favorito antigo no navegador — você precisará arrastar o botão de novo. Continuar?')) return;
+  try {
+    await chamar('RegenerarTokenCaptura');
+    await carregarCaptura();
+    toast('Novo token gerado. Arraste o botão azul para a barra de favoritos de novo.', 'info', 8000);
+  } catch (e) {
+    toast(String(e), 'erro', 8000);
+  }
 }
 
 function alternarProvedor() {

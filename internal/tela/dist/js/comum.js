@@ -13,6 +13,7 @@ const estado = {
   categorias: [],
   mercados: [],
   produtos: [],
+  grupos: [],
   mesAtual: '',
   compraEditando: null,
   linhaNovoProduto: null,
@@ -23,6 +24,7 @@ async function recarregarBase() {
     chamar('ListarCategorias'), chamar('ListarMercados'),
   ]);
   estado.produtos = await chamar('ListarProdutos', '');
+  estado.grupos = await chamar('ListarGrupos', '');
   atualizarBadgeRevisao();
 }
 
@@ -40,6 +42,7 @@ async function switchPage(nome) {
   document.querySelectorAll('.nav-btn').forEach(b =>
     b.classList.toggle('active', b.dataset.page === nome));
   if (nome === 'principal') await carregarDashboard();
+  if (nome === 'analises') await carregarAnalises();
   if (nome === 'compras') await carregarCompras();
   if (nome === 'produtos') await carregarProdutos();
   if (nome === 'mercados') await carregarMercados();
@@ -88,6 +91,11 @@ function agoraLocal() {
   const d = new Date();
   const p = n => String(n).padStart(2, '0');
   return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+// ---- Busca sem acento (combobox de produtos) ----
+function normBusca(s) {
+  return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 }
 
 // ---- HTML seguro ----
@@ -141,11 +149,6 @@ function opcoesMercados(selecionado) {
   return '<option value="0">— sem mercado —</option>' + estado.mercados.map(m =>
     `<option value="${m.id}" ${m.id === selecionado ? 'selected' : ''}>${esc(m.apelido || m.nome)}</option>`).join('');
 }
-function opcoesProdutos(selecionado) {
-  return '<option value="0">— sem produto —</option>' + estado.produtos.map(p =>
-    `<option value="${p.id}" ${p.id === selecionado ? 'selected' : ''}>${esc(p.nome)}</option>`).join('') +
-    '<option value="novo">＋ criar produto…</option>';
-}
 function nomeCategoria(id) {
   const c = estado.categorias.find(c => c.id === id);
   return c ? c.nome : 'Sem categoria';
@@ -169,13 +172,24 @@ document.addEventListener('DOMContentLoaded', () => {
     if (arq) importarArquivo(arq);
   });
   document.addEventListener('paste', e => {
-    if (!document.getElementById('page-compras').classList.contains('active') &&
-        !document.getElementById('page-editor').classList.contains('active')) return;
+    const emCompras = document.getElementById('page-compras').classList.contains('active');
+    const emEditor = document.getElementById('page-editor').classList.contains('active');
+    if (!emCompras && !emEditor) return;
     for (const item of e.clipboardData.items) {
       if (item.type.startsWith('image/')) {
         importarArquivo(item.getAsFile());
-        break;
+        return;
       }
+    }
+    // HTML da consulta SEFAZ colado direto na tela Compras (fora de campos de texto):
+    // importa na hora, sem passar pelo modal.
+    if (!emCompras) return;
+    const alvo = e.target;
+    if (alvo && /^(INPUT|TEXTAREA|SELECT)$/.test(alvo.tagName)) return;
+    const texto = e.clipboardData.getData('text/plain');
+    if (texto && texto.length > 300 && /<html|<!doctype|Qtde total de|id="tabResult"/i.test(texto)) {
+      e.preventDefault();
+      importarHTMLDireto(texto);
     }
   });
 });

@@ -99,6 +99,35 @@ input, textarea, select { -webkit-user-select: text; user-select: text; }
 }
 .card-rotulo { font-size: 12px; color: var(--text-muted); margin-bottom: 6px; }
 .card-valor { font-size: 22px; font-weight: 700; }
+.card-sub { font-size: 11.5px; color: var(--text-muted); margin-top: 5px; min-height: 14px; }
+.estourou { color: var(--red); }
+
+/* ---- Evolução mensal (gráfico de colunas em CSS puro) ---- */
+.evolucao-area {
+  position: relative; display: flex; align-items: flex-end; gap: 8px;
+  height: 170px; padding: 0 2px;
+}
+.evolucao-coluna {
+  flex: 1; min-height: 2px; background: linear-gradient(180deg, var(--accent), #1d4ed8);
+  border-radius: 4px 4px 0 0;
+}
+.evolucao-coluna:hover { filter: brightness(1.2); }
+.evolucao-meta {
+  position: absolute; left: 0; right: 0; border-top: 2px dashed var(--yellow);
+  pointer-events: none; opacity: 0.85;
+}
+.evolucao-rotulos { display: flex; gap: 8px; padding: 4px 2px 0; }
+.evolucao-rotulos span {
+  flex: 1; text-align: center; font-size: 10.5px; color: var(--text-muted);
+  white-space: nowrap; overflow: hidden;
+}
+
+/* ---- Mini-barra de percentual (Pareto / faixas) ---- */
+.mini-barra {
+  display: inline-block; vertical-align: middle; width: 70px; height: 8px;
+  background: var(--bg-input); border-radius: 4px; overflow: hidden; margin-right: 6px;
+}
+.mini-barra-preenchimento { height: 100%; background: var(--accent); border-radius: 4px; }
 
 /* ---- Inputs e botões ---- */
 .input {
@@ -151,6 +180,7 @@ label .input, label .linha { margin-top: 5px; }
 }
 .badge-review { background: var(--yellow-bg); color: var(--yellow); }
 .badge-confirmed { background: var(--green-bg); color: var(--green); }
+.badge-caro { background: var(--red-bg); color: var(--red); }
 .badge-origem { background: rgba(59, 130, 246, 0.16); color: #93c5fd; text-transform: none; }
 .badge-ia { background: rgba(192, 132, 252, 0.18); color: #c084fc; flex: none; }
 .linha-com-selo { display: flex; gap: 6px; align-items: center; }
@@ -195,6 +225,18 @@ label .input, label .linha { margin-top: 5px; }
 #ed-itens .col-preco { width: 110px; }
 #ed-itens .col-total { width: 110px; }
 
+/* ---- Combobox de produto (busca + criação inline) ---- */
+.combo-wrap { position: relative; }
+.combo-lista {
+  position: absolute; top: calc(100% + 2px); left: 0; min-width: 100%; width: max-content;
+  max-width: 340px; z-index: 40; max-height: 240px; overflow-y: auto;
+  background: var(--bg-input); border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+.combo-item { padding: 7px 10px; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.combo-item:hover, .combo-item.ativo { background: rgba(59, 130, 246, 0.18); }
+.combo-item-criar { color: #93c5fd; }
+
 /* ---- Chips de categoria ---- */
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chip {
@@ -203,6 +245,23 @@ label .input, label .linha { margin-top: 5px; }
   border-radius: 999px; padding: 5px 12px; font-size: 12.5px; cursor: pointer;
 }
 .chip:hover { border-color: var(--accent); }
+
+/* ---- Abas (Itens Genéricos | Produtos) ---- */
+.abas { display: flex; gap: 6px; margin-bottom: 14px; }
+.aba-btn {
+  background: var(--bg-card); border: 1px solid var(--border); color: var(--text-muted);
+  border-radius: 8px; padding: 8px 16px; font: inherit; font-weight: 600; cursor: pointer;
+}
+.aba-btn:hover { border-color: var(--accent); color: var(--text-main); }
+.aba-btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+/* ---- Micro-linha da proposta (grupo · embalagem · essencial) no editor ---- */
+.proposta-linha {
+  margin-top: 4px; font-size: 11.5px; color: var(--text-muted); cursor: pointer;
+  display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+}
+.proposta-linha:hover { color: var(--text-main); }
+.proposta-linha .badge { cursor: pointer; }
 
 /* ---- Modais ---- */
 .modal-overlay {

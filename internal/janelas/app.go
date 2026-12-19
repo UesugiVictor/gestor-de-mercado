@@ -21,10 +21,12 @@ import (
 
 	"gestor/internal/analises"
 	"gestor/internal/banco"
+	"gestor/internal/captura"
 	"gestor/internal/catalogo"
 	"gestor/internal/compras"
 	"gestor/internal/config"
 	"gestor/internal/extracao"
+	"gestor/internal/unidades"
 )
 
 type App struct {
@@ -40,6 +42,7 @@ type App struct {
 	cfg          config.Config
 	ctx          context.Context
 	avisoInicial string
+	cap          *captura.Servidor
 	// fabricaIA troca o adaptador real de IA por um falso nos testes; nil em produção.
 	fabricaIA func(config.Config) extracao.Classificador
 }
@@ -72,8 +75,29 @@ func NovoApp(pasta, caminhoDB, versao string) (*App, error) {
 	}, nil
 }
 
-func (a *App) startup(ctx context.Context) { a.ctx = ctx }
-func (a *App) shutdown(context.Context)    { _ = a.db.Fechar() }
+func (a *App) startup(ctx context.Context) {
+	a.ctx = ctx
+	cfg := a.config()
+	serv, err := captura.Iniciar(cfg.PortaCaptura, cfg.TokenCaptura, a.receberCapturaLocal)
+	if err != nil {
+		// Porta ocupada não derruba o app: o resto funciona e o aviso explica.
+		if a.avisoInicial != "" {
+			a.avisoInicial += " "
+		}
+		a.avisoInicial += "Captura do navegador indisponível: " + err.Error()
+		return
+	}
+	a.cap = serv
+}
+
+func (a *App) shutdown(context.Context) {
+	if a.cap != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = a.cap.Fechar(ctx)
+		cancel()
+	}
+	_ = a.db.Fechar()
+}
 
 func (a *App) Versao() string { return a.versao }
 
@@ -119,15 +143,47 @@ func (a *App) SalvarConfig(c config.Config) error {
 	if !finitoEntre(c.CotacaoDolarBRL, maxCotacaoDolarBRL) {
 		return fmt.Errorf("cotação do dólar inválida: use um valor maior que zero e até R$ %d", maxCotacaoDolarBRL)
 	}
+	if c.PortaCaptura != 0 && (c.PortaCaptura < 1024 || c.PortaCaptura > 65535) {
+		return fmt.Errorf("porta de captura inválida: use uma porta entre 1024 e 65535 (ou 0 para manter a atual)")
+	}
 	// Grava o arquivo e troca a memória sob o mesmo Lock: dois salvamentos simultâneos
 	// não deixam disco e memória com versões diferentes.
 	a.cfgMu.Lock()
 	defer a.cfgMu.Unlock()
+	// A tela de configurações não envia porta/token: zero/vazio significa "manter".
+	// Nunca apagar o token acidentalmente ao salvar outras configurações.
+	if c.PortaCaptura == 0 {
+		c.PortaCaptura = a.cfg.PortaCaptura
+	}
+	if c.TokenCaptura == "" {
+		c.TokenCaptura = a.cfg.TokenCaptura
+	}
 	if err := config.Salvar(a.pasta, c); err != nil {
 		return err
 	}
 	a.cfg = c
 	return nil
+}
+
+// RegenerarTokenCaptura sorteia um token novo, persiste e atualiza o listener em
+// execução — o favorito antigo no navegador deixa de funcionar.
+func (a *App) RegenerarTokenCaptura() (string, error) {
+	token, err := config.GerarTokenCaptura()
+	if err != nil {
+		return "", err
+	}
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	c := a.cfg
+	c.TokenCaptura = token
+	if err := config.Salvar(a.pasta, c); err != nil {
+		return "", err
+	}
+	a.cfg = c
+	if a.cap != nil {
+		a.cap.AtualizarToken(token)
+	}
+	return token, nil
 }
 
 // finitoEntre diz se v é finito, > 0 e ≤ max.
@@ -190,7 +246,51 @@ func (a *App) HistoricoPrecos(produtoID int64) ([]analises.PontoPreco, error) {
 	return a.ana.HistoricoPrecos(produtoID)
 }
 
-func (a *App) RankingMercados() ([]analises.EstatMercado, error) { return a.ana.RankingMercados() }
+func (a *App) RankingMercados() ([]analises.EstatMercado, error) { return a.RankingMercadosJanela(0) }
+
+// ---- Comparador de mercados (Fase 3) ----
+
+func (a *App) RankingMercadosJanela(dias int) ([]analises.EstatMercado, error) {
+	return a.ana.RankingMercados(dias)
+}
+
+func (a *App) IndiceCestaMercados(dias int) ([]analises.IndiceMercado, error) {
+	return a.ana.IndiceCestaMercados(dias)
+}
+
+func (a *App) MelhorMercadoPorCategoria(dias int) ([]analises.RankingCategoriaMercados, error) {
+	return a.ana.MelhorMercadoPorCategoria(dias)
+}
+
+func (a *App) ComparativoPorGrupo(grupoID int64, dias int) (analises.ComparativoGrupo, error) {
+	return a.ana.ComparativoPorGrupo(grupoID, dias)
+}
+
+// ---- Padrões de gasto (Fase 4) ----
+
+func (a *App) ObterMetas() (analises.Metas, error) { return a.ana.ObterMetas() }
+
+func (a *App) SalvarMetas(m analises.Metas) error { return a.ana.SalvarMetas(m) }
+
+func (a *App) EvolucaoMensal(mesRef string, numMeses int) (analises.Evolucao, error) {
+	return a.ana.EvolucaoMensal(mesRef, numMeses)
+}
+
+func (a *App) DetalheCategoriaNoMes(mes string, categoriaID int64) (analises.DetalheCategoria, error) {
+	return a.ana.DetalheCategoriaNoMes(mes, categoriaID)
+}
+
+func (a *App) ParetoItens(diasJanela, limite int) ([]analises.ItemPareto, error) {
+	return a.ana.ParetoItens(diasJanela, limite)
+}
+
+func (a *App) InflacaoPessoal(diasJanela int) (analises.ResumoInflacao, error) {
+	return a.ana.InflacaoPessoal(diasJanela)
+}
+
+func (a *App) PadraoFrequencia(mes string, diasJanela int) (analises.PadraoFrequencia, error) {
+	return a.ana.PadraoFrequencia(mes, diasJanela)
+}
 
 // ---- Compras ----
 
@@ -462,6 +562,79 @@ func (a *App) ImportarHTML(html, chave, urlConsulta string) (Importacao, error) 
 	return a.gravarRascunho(res, html, efetiva, "")
 }
 
+// ---- Captura do navegador (bookmarklet → listener local) ----
+
+// InfoCaptura é o estado do listener local + o favorito arrastável para o navegador.
+type InfoCaptura struct {
+	Ativo       bool   `json:"ativo"`
+	Porta       int    `json:"porta"`
+	Token       string `json:"token"`
+	Bookmarklet string `json:"bookmarklet"`
+}
+
+func (a *App) ObterInfoCaptura() InfoCaptura {
+	cfg := a.config()
+	info := InfoCaptura{Porta: cfg.PortaCaptura, Token: cfg.TokenCaptura}
+	if a.cap != nil {
+		info.Ativo = true
+		info.Porta = a.cap.Porta()
+	}
+	info.Bookmarklet = bookmarkletCaptura(info.Porta, cfg.TokenCaptura)
+	return info
+}
+
+// bookmarkletCaptura monta o favorito numa linha só: envia o HTML da página ao listener
+// local; se a conexão falhar (Safari/mixed-content, CSP, app fechado), copia o HTML para
+// colar com ⌘V na tela Compras.
+func bookmarkletCaptura(porta int, token string) string {
+	return fmt.Sprintf(`javascript:(function(){var h=document.documentElement.outerHTML;fetch('http://127.0.0.1:%d/api/captura',{method:'POST',headers:{'Content-Type':'application/json','X-Gestor-Token':'%s'},body:JSON.stringify({html:h,url:location.href})}).then(function(r){if(r.ok){var d=document.createElement('div');d.textContent='Nota enviada ao Gestor de Mercado!';d.style.cssText='position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#16a34a;color:#fff;text-align:center;padding:10px;font:14px sans-serif';document.body.appendChild(d);setTimeout(function(){d.remove();},3000);}else{r.json().then(function(j){alert('Gestor de Mercado: '+(j.erro||('erro '+r.status)));},function(){alert('Gestor de Mercado: erro '+r.status);});}}).catch(function(){var m='Não consegui conectar ao app (está aberto? Safari bloqueia envio direto). O HTML foi copiado — abra o Gestor de Mercado e aperte ⌘V na tela Compras.';navigator.clipboard.writeText(h).then(function(){alert(m);},function(){alert('Não consegui conectar ao app (está aberto? Safari bloqueia envio direto) e não consegui copiar o HTML. Copie o código-fonte da página e cole na tela Compras.');});});})();`, porta, token)
+}
+
+// receberCapturaLocal é o callback do listener: importa o HTML como rascunho, traz a
+// janela para frente e abre o editor direto no frontend via evento.
+func (a *App) receberCapturaLocal(html, urlOrigem string) (int64, string, error) {
+	imp, err := a.ImportarHTML(html, "", urlOrigem)
+	if err != nil {
+		return 0, "", err
+	}
+	if imp.Compra == nil {
+		return 0, imp.Aviso, fmt.Errorf("%s", imp.Aviso)
+	}
+	if a.ctx != nil {
+		runtime.WindowUnminimise(a.ctx)
+		runtime.Show(a.ctx)
+		runtime.EventsEmit(a.ctx, "nota:importada", imp)
+	}
+	return imp.Compra.ID, imp.Aviso, nil
+}
+
+// ImportarTextoEntrada aceita uma URL de QR (.gov.br) OU uma chave de 44 dígitos e
+// decide pelo conteúdo: http(s):// consulta pela URL; senão tenta a chave impressa.
+func (a *App) ImportarTextoEntrada(texto string) (Importacao, error) {
+	texto = strings.TrimSpace(texto)
+	if !strings.HasPrefix(texto, "http://") && !strings.HasPrefix(texto, "https://") {
+		return a.ImportarPorChave(texto)
+	}
+	payload, err := extracao.ParsearPayload(texto)
+	if err != nil {
+		return Importacao{}, err
+	}
+	if payload.Chave != "" {
+		if ja, _ := a.comp.ChaveJaExiste(payload.Chave); ja {
+			return Importacao{Aviso: "Esta nota já foi importada (chave " + resumoChave(payload.Chave) + ")."}, nil
+		}
+	}
+	url, ok := urlDeConsulta(payload)
+	if !ok {
+		return Importacao{
+			PrecisaManual: true,
+			Aviso:         "A URL aponta para um endereço que não é portal da SEFAZ (" + hostDe(payload.URL) + "); por segurança o app não consulta esse endereço. Digite a chave impressa na nota, cole o HTML da consulta feita no portal da SEFAZ ou insira a compra manualmente.",
+			Chave:         payload.Chave,
+		}, nil
+	}
+	return a.consultarSEFAZ(url, payload.Chave, "")
+}
+
 // AbrirConsulta abre a URL da NFC-e no navegador padrão do usuário. Só portal da SEFAZ
 // (.gov.br): a URL pode ter vindo de um QR de terceiros.
 func (a *App) AbrirConsulta(url string) error {
@@ -523,9 +696,10 @@ func soDigitos(s string) string {
 const maxNomesIA = 60
 
 // sugerirClassificacao é o ÚNICO ponto de chamada de IA do app: só texto, sem foto,
-// 1 chamada por importação, com tetos (60 nomes / 300 produtos / 8192 tokens de saída)
-// e portão de orçamento mensal. Devolve um status legível para a tela — nada falha em
-// silêncio. É sugestão: vai marcada para a revisão e só vira aprendizado ao confirmar.
+// 1 chamada por importação, com tetos (60 nomes / 200 produtos por relevância / 300
+// grupos / 8192 tokens de saída) e portão de orçamento mensal. Devolve um status legível
+// para a tela — nada falha em silêncio. É sugestão: vai marcada para a revisão e só vira
+// aprendizado ao confirmar.
 func (a *App) sugerirClassificacao(c *compras.Compra) string {
 	// Um retrato só: provedor, chave e orçamento da mesma versão da config, mesmo que
 	// o usuário salve Configurações no meio da importação.
@@ -578,18 +752,29 @@ func (a *App) sugerirClassificacao(c *compras.Compra) string {
 	if err != nil {
 		return "Erro ao ler categorias: " + err.Error()
 	}
-	prods, err := a.cat.ListarProdutos("")
+	grupos, err := a.cat.ListarGrupos("")
+	if err != nil {
+		return "Erro ao ler itens genéricos: " + err.Error()
+	}
+	if len(grupos) > 300 {
+		grupos = grupos[:300]
+	}
+	// Relevância (frequência + recência), não ordem alfabética: o corte de 200 não pode
+	// esconder justamente os produtos que o usuário compra.
+	prods, err := a.cat.ListarProdutosParaIA(200)
 	if err != nil {
 		return "Erro ao ler produtos: " + err.Error()
-	}
-	if len(prods) > 300 {
-		prods = prods[:300]
 	}
 	pedido := extracao.PedidoClassificacao{Itens: desconhecidos}
 	catValidas := map[int64]bool{}
 	for _, ct := range cats {
 		pedido.Categorias = append(pedido.Categorias, extracao.CategoriaRef{ID: ct.ID, Nome: ct.Nome})
 		catValidas[ct.ID] = true
+	}
+	gruposValidos := map[int64]bool{}
+	for _, g := range grupos {
+		pedido.Grupos = append(pedido.Grupos, extracao.GrupoRef{ID: g.ID, Nome: g.Nome, Categoria: g.CategoriaID, Unidade: g.UnidadeBase})
+		gruposValidos[g.ID] = true
 	}
 	prodValidos := map[int64]bool{}
 	for _, p := range prods {
@@ -628,11 +813,14 @@ func (a *App) sugerirClassificacao(c *compras.Compra) string {
 		if !ok {
 			continue
 		}
-		// Só aceita ids que existem no catálogo: a IA não pode inventar produto/categoria.
+		// Só aceita ids que existem no catálogo: a IA não pode inventar produto/categoria/grupo.
 		aplicou := false
 		if s.ProdutoID > 0 && prodValidos[s.ProdutoID] {
 			it.ProdutoID = s.ProdutoID
 			it.NovoProdutoNome = ""
+			it.NovoGrupoNome = ""
+			it.NovoPackSize = 0
+			it.NovoPackUnit = ""
 			it.SugestaoIA = true
 			aplicou = true
 		} else if strings.TrimSpace(s.NomeProduto) != "" {
@@ -640,6 +828,25 @@ func (a *App) sugerirClassificacao(c *compras.Compra) string {
 			it.NovoProdutoNome = strings.TrimSpace(s.NomeProduto)
 			it.SugestaoIA = true
 			aplicou = true
+			// Item genérico: id existente vence; senão a proposta de nome nasce junto.
+			if s.GrupoID > 0 && gruposValidos[s.GrupoID] {
+				it.GrupoID = s.GrupoID
+				it.NovoGrupoNome = ""
+			} else if nomeGrupo := strings.TrimSpace(s.NomeGrupo); nomeGrupo != "" {
+				it.GrupoID = 0
+				it.NovoGrupoNome = nomeGrupo
+				it.NovoEssencial = s.Essencial == nil || *s.Essencial
+			}
+			// Embalagem: só valores plausíveis e unidade do vocabulário canônico.
+			packUnit := unidades.Normalizar(s.PackUnit)
+			if s.PackSize > 0 && s.PackSize <= 100000 &&
+				(packUnit == "un" || packUnit == "kg" || packUnit == "g" || packUnit == "L" || packUnit == "ml") {
+				it.NovoPackSize = s.PackSize
+				it.NovoPackUnit = packUnit
+			} else {
+				it.NovoPackSize = 0
+				it.NovoPackUnit = ""
+			}
 		}
 		if s.CategoriaID > 0 && catValidas[s.CategoriaID] && it.CategoriaID == 0 {
 			it.CategoriaID = s.CategoriaID
@@ -679,6 +886,11 @@ func (a *App) SugerirAgora(id int64) (ResultadoIA, error) {
 			c.Itens[i].ProdutoID = 0
 			c.Itens[i].CategoriaID = 0
 			c.Itens[i].NovoProdutoNome = ""
+			c.Itens[i].GrupoID = 0
+			c.Itens[i].NovoGrupoNome = ""
+			c.Itens[i].NovoPackSize = 0
+			c.Itens[i].NovoPackUnit = ""
+			c.Itens[i].NovoEssencial = true
 			c.Itens[i].SugestaoIA = false
 		}
 	}
@@ -731,3 +943,31 @@ func (a *App) ListarProdutos(busca string) ([]catalogo.Produto, error) {
 func (a *App) SalvarProduto(p catalogo.Produto) (int64, error) { return a.cat.SalvarProduto(p) }
 
 func (a *App) ExcluirProduto(id int64) error { return a.cat.ExcluirProduto(id) }
+
+func (a *App) MesclarProdutos(origemID, destinoID int64) error {
+	return a.cat.MesclarProdutos(origemID, destinoID)
+}
+
+func (a *App) MesclarMercados(origemID, destinoID int64) error {
+	return a.cat.MesclarMercados(origemID, destinoID)
+}
+
+// ---- Itens genéricos (famílias) ----
+
+func (a *App) ListarGrupos(busca string) ([]catalogo.GrupoItem, error) {
+	return a.cat.ListarGrupos(busca)
+}
+
+func (a *App) SalvarGrupo(g catalogo.GrupoItem) (int64, error) { return a.cat.SalvarGrupo(g) }
+
+func (a *App) ExcluirGrupo(id int64) error { return a.cat.ExcluirGrupo(id) }
+
+func (a *App) MesclarGrupos(origemID, destinoID int64) error {
+	return a.cat.MesclarGrupos(origemID, destinoID)
+}
+
+// HistoricoPrecosGrupo é o histórico unificado do item genérico: todas as marcas/SKUs
+// do grupo, com o preço já normalizado para a unidade-base (R$/kg, R$/L, R$/un).
+func (a *App) HistoricoPrecosGrupo(grupoID int64) ([]analises.PontoPrecoGrupo, error) {
+	return a.ana.HistoricoPrecosGrupo(grupoID)
+}

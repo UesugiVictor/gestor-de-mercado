@@ -812,3 +812,128 @@ func TestCriarNaoCasaEANPeloNome(t *testing.T) {
 		t.Fatalf("nome cru casou por EAN: produto %d", c.Itens[0].ProdutoID)
 	}
 }
+
+// TestConfirmarCriaGrupoEEmbalagem: o item genérico e o SKU com embalagem nascem juntos
+// na confirmação, numa transação única; propostas repetidas não duplicam o grupo.
+func TestConfirmarCriaGrupoEEmbalagem(t *testing.T) {
+	s, cat := montar(t)
+	id, err := s.Criar(Compra{Data: "2026-12-14T10:00", Origem: "qrcode", Status: "review", TotalCentavos: 5590,
+		Itens: []Item{
+			{NomeBruto: "CAFE PILAO 500G", Quantidade: 2, Unidade: "un", PrecoUnitarioCentavos: 1800, TotalCentavos: 3600,
+				CategoriaID: 4, SugestaoIA: true, NovoProdutoNome: "Café Pilão 500g",
+				NovoGrupoNome: "Café Torrado", NovoPackSize: 500, NovoPackUnit: "g", NovoEssencial: true},
+			{NomeBruto: "CHOCOLATE X 90G", Quantidade: 1, Unidade: "un", PrecoUnitarioCentavos: 1990, TotalCentavos: 1990,
+				CategoriaID: 4, SugestaoIA: true, NovoProdutoNome: "Chocolate X 90g",
+				NovoGrupoNome: "Chocolate", NovoPackSize: 90, NovoPackUnit: "g", NovoEssencial: false},
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Obter(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Itens[0].NovoGrupoNome != "Café Torrado" || c.Itens[0].NovoPackSize != 500 || c.Itens[1].NovoEssencial {
+		t.Fatalf("propostas não persistiram no rascunho: %+v", c.Itens)
+	}
+	if err := s.Confirmar(c); err != nil {
+		t.Fatal(err)
+	}
+	grupos, err := cat.ListarGrupos("")
+	if err != nil || len(grupos) != 2 {
+		t.Fatalf("grupos criados = %d (%v), esperava 2", len(grupos), err)
+	}
+	var cafe, choc catalogo.GrupoItem
+	for _, g := range grupos {
+		switch g.Nome {
+		case "Café Torrado":
+			cafe = g
+		case "Chocolate":
+			choc = g
+		}
+	}
+	if cafe.UnidadeBase != "kg" || !cafe.Essencial || cafe.NumProdutos != 1 {
+		t.Fatalf("grupo do café errado: %+v", cafe)
+	}
+	if choc.UnidadeBase != "kg" || choc.Essencial {
+		t.Fatalf("grupo do chocolate deveria ser extra: %+v", choc)
+	}
+	prods, err := cat.ListarProdutos("")
+	if err != nil || len(prods) != 2 {
+		t.Fatalf("produtos = %d (%v)", len(prods), err)
+	}
+	for _, p := range prods {
+		if p.Nome == "Café Pilão 500g" {
+			if p.GrupoID != cafe.ID || p.PackSize != 500 || p.PackUnit != "g" || !p.Essencial {
+				t.Fatalf("SKU do café sem grupo/embalagem: %+v", p)
+			}
+		}
+	}
+	// Obter devolve o grupo do produto e as propostas limpas.
+	c2, err := s.Obter(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range c2.Itens {
+		if it.GrupoID == 0 || it.GrupoNome == "" || it.NovoGrupoNome != "" || it.NovoPackSize != 0 || it.SugestaoIA {
+			t.Fatalf("item confirmado sem grupo ou com proposta sobrando: %+v", it)
+		}
+	}
+	// Categoria herdada do grupo quando nem item nem produto têm categoria própria.
+	gid, err := cat.SalvarGrupo(catalogo.GrupoItem{Nome: "Sabão Líquido", CategoriaID: 6, UnidadeBase: "L"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := cat.SalvarProduto(catalogo.Produto{Nome: "Sabão Y 1L", GrupoID: gid, PackSize: 1, PackUnit: "L"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := s.Criar(Compra{Data: "2026-12-15T10:00", Origem: "manual", TotalCentavos: 900,
+		Itens: []Item{{NomeBruto: "SABAO Y 1L", ProdutoID: pid, Quantidade: 1, TotalCentavos: 900}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3, _ := s.Obter(id2)
+	if c3.Itens[0].CategoriaID != 6 {
+		t.Fatalf("categoria não herdou do grupo: %+v", c3.Itens[0])
+	}
+}
+
+// TestConfirmarGrupoAtomico: falha depois da criação do grupo/produto desfaz tudo —
+// nada de item genérico órfão de uma confirmação que devolveu erro.
+func TestConfirmarGrupoAtomico(t *testing.T) {
+	s, _ := montar(t)
+	id, err := s.Criar(Compra{Data: "2026-12-14T10:00", Origem: "qrcode", Status: "review", TotalCentavos: 100,
+		Itens: []Item{
+			{NomeBruto: "CAFE PILAO 500G", Quantidade: 1, Unidade: "un", TotalCentavos: 100,
+				SugestaoIA: true, NovoProdutoNome: "Café Pilão 500g", NovoGrupoNome: "Café Torrado", NovoPackSize: 500, NovoPackUnit: "g"},
+			{NomeBruto: "BOOM", Quantidade: 1, TotalCentavos: 0},
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// O trigger nasce depois do rascunho: a falha é na regravação dos itens do Confirmar,
+	// depois de grupo e produto já criados dentro da tx.
+	if _, err := s.C.Exec(`CREATE TRIGGER falha_item BEFORE INSERT ON items
+		WHEN NEW.raw_name = 'BOOM' BEGIN SELECT RAISE(ABORT, 'falha forçada'); END`); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Obter(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirmar(c); err == nil {
+		t.Fatal("confirmação deveria falhar")
+	}
+	var n int
+	if err := s.C.QueryRow("SELECT COUNT(*) FROM item_groups").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("grupo órfão após rollback: %d (%v)", n, err)
+	}
+	if err := s.C.QueryRow("SELECT COUNT(*) FROM products").Scan(&n); err != nil || n != 0 {
+		t.Fatalf("produto órfão após rollback: %d (%v)", n, err)
+	}
+	c2, _ := s.Obter(id)
+	if c2.Status != "review" {
+		t.Fatalf("compra ficou confirmada após erro: %s", c2.Status)
+	}
+}

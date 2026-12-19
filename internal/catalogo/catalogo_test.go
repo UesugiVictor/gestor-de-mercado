@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gestor/internal/banco"
 )
@@ -213,6 +214,143 @@ func TestExcluirProduto(t *testing.T) {
 	}
 }
 
+func compraComItem(t *testing.T, s *Servico, produtoID int64) int64 {
+	t.Helper()
+	r, err := s.C.Exec("INSERT INTO purchases (purchased_at, total_cents, source) VALUES ('2026-12-10T10:00', 100, 'manual')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compra, _ := r.LastInsertId()
+	if _, err := s.C.Exec(`INSERT INTO items (purchase_id, product_id, raw_name, unit_price_cents, total_cents)
+		VALUES (?, ?, 'X', 100, 100)`, compra, produtoID); err != nil {
+		t.Fatal(err)
+	}
+	return compra
+}
+
+func TestMesclarProdutos(t *testing.T) {
+	s := montar(t)
+	origem, err := s.SalvarProduto(Produto{Nome: "Leite Pirac 1L", EAN: "7891234567890", Aliases: []string{"LEIT INT PIRAC 1L"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	destino, err := s.SalvarProduto(Produto{Nome: "Leite Integral 1L"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	compra := compraComItem(t, s, origem)
+	if _, err := s.C.Exec("INSERT INTO shopping_list_items (product_id, name) VALUES (?, 'leite')", origem); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.MesclarProdutos(origem, destino); err != nil {
+		t.Fatal(err)
+	}
+	if n := contar(t, s, "SELECT COUNT(*) FROM items WHERE purchase_id=? AND product_id=?", compra, destino); n != 1 {
+		t.Fatal("item da compra não foi reapontado para o destino")
+	}
+	if n := contar(t, s, "SELECT COUNT(*) FROM shopping_list_items WHERE product_id=?", destino); n != 1 {
+		t.Fatal("item da lista não foi reapontado para o destino")
+	}
+	pid, err := s.ProdutoPorAlias("LEIT INT PIRAC 1L")
+	if err != nil || pid != destino {
+		t.Fatalf("alias não moveu: %d (%v)", pid, err)
+	}
+	// O nome canônico antigo vira alias do destino.
+	pid, err = s.ProdutoPorAlias("Leite Pirac 1L")
+	if err != nil || pid != destino {
+		t.Fatalf("nome antigo não virou alias: %d (%v)", pid, err)
+	}
+	var ean string
+	if err := s.C.QueryRow("SELECT COALESCE(ean,'') FROM products WHERE id=?", destino).Scan(&ean); err != nil || ean != "7891234567890" {
+		t.Fatalf("EAN não copiado para o destino: %q (%v)", ean, err)
+	}
+	if n := contar(t, s, "SELECT COUNT(*) FROM products WHERE id=?", origem); n != 0 {
+		t.Fatal("produto de origem não foi removido")
+	}
+}
+
+func TestMesclarProdutosNaoSobrescreveEANDestino(t *testing.T) {
+	s := montar(t)
+	origem, err := s.SalvarProduto(Produto{Nome: "Café A", EAN: "7891111111111"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	destino, err := s.SalvarProduto(Produto{Nome: "Café B", EAN: "7892222222222"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MesclarProdutos(origem, destino); err != nil {
+		t.Fatal(err)
+	}
+	var ean string
+	if err := s.C.QueryRow("SELECT ean FROM products WHERE id=?", destino).Scan(&ean); err != nil || ean != "7892222222222" {
+		t.Fatalf("EAN do destino foi sobrescrito: %q (%v)", ean, err)
+	}
+}
+
+func TestMesclarProdutosRejeitaInvalidos(t *testing.T) {
+	s := montar(t)
+	id, err := s.SalvarProduto(Produto{Nome: "Único"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, par := range [][2]int64{{id, id}, {0, id}, {id, 0}, {id, 99999}, {99999, id}} {
+		if err := s.MesclarProdutos(par[0], par[1]); err == nil {
+			t.Errorf("mesclar %v deveria falhar", par)
+		}
+	}
+	if n := contar(t, s, "SELECT COUNT(*) FROM products WHERE id=?", id); n != 1 {
+		t.Fatal("produto sumiu numa mesclagem inválida")
+	}
+}
+
+func TestMesclarMercados(t *testing.T) {
+	s := montar(t)
+	origem, err := s.SalvarMercado(Mercado{Nome: "BH", CNPJ: "04641376047604"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	destino, err := s.SalvarMercado(Mercado{Nome: "Supermercados BH", Apelido: "BH"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.C.Exec("INSERT INTO purchases (store_id, purchased_at, total_cents, source) VALUES (?, '2026-12-10T10:00', 100, 'manual')", origem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compra, _ := r.LastInsertId()
+
+	if err := s.MesclarMercados(origem, destino); err != nil {
+		t.Fatal(err)
+	}
+	var loja int64
+	if err := s.C.QueryRow("SELECT store_id FROM purchases WHERE id=?", compra).Scan(&loja); err != nil || loja != destino {
+		t.Fatalf("compra não moveu: loja %d (%v)", loja, err)
+	}
+	var cnpj string
+	if err := s.C.QueryRow("SELECT COALESCE(cnpj,'') FROM stores WHERE id=?", destino).Scan(&cnpj); err != nil || cnpj != "04641376047604" {
+		t.Fatalf("CNPJ não copiado: %q (%v)", cnpj, err)
+	}
+	if n := contar(t, s, "SELECT COUNT(*) FROM stores WHERE id=?", origem); n != 0 {
+		t.Fatal("mercado de origem não foi removido")
+	}
+	// Destino com CNPJ próprio não perde o seu.
+	comCNPJ, err := s.SalvarMercado(Mercado{Nome: "Outro", CNPJ: "12345678000199"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MesclarMercados(comCNPJ, destino); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.C.QueryRow("SELECT cnpj FROM stores WHERE id=?", destino).Scan(&cnpj); err != nil || cnpj != "04641376047604" {
+		t.Fatalf("CNPJ do destino sobrescrito: %q (%v)", cnpj, err)
+	}
+	if err := s.MesclarMercados(destino, destino); err == nil {
+		t.Fatal("origem == destino deveria falhar")
+	}
+}
+
 // As variantes "Com" funcionam dentro da tx (com a conexão única, usar s.C travaria) e só
 // persistem se a tx confirmar.
 func TestVariantesComExecutorNaTx(t *testing.T) {
@@ -247,5 +385,288 @@ func TestVariantesComExecutorNaTx(t *testing.T) {
 		if n := contar(t, s, "SELECT COUNT(*) FROM products WHERE canonical_name='Leite' AND default_unit='L'"); (n == 1) != confirmar {
 			t.Fatalf("confirmar=%v: produtos = %d", confirmar, n)
 		}
+	}
+}
+
+// ---- Itens genéricos (Fase 2) ----
+
+func TestGrupoCRUD(t *testing.T) {
+	s := montar(t)
+	gid, err := s.SalvarGrupo(GrupoItem{Nome: " Café Torrado ", CategoriaID: 4, UnidadeBase: "g", Essencial: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grupos, err := s.ListarGrupos("")
+	if err != nil || len(grupos) != 1 {
+		t.Fatalf("listagem: %v (%v)", grupos, err)
+	}
+	g := grupos[0]
+	if g.Nome != "Café Torrado" || g.UnidadeBase != "kg" || !g.Essencial || g.NumProdutos != 0 || g.CategoriaID != 4 {
+		t.Fatalf("grupo gravado errado: %+v", g)
+	}
+	// ml → L; unidade fora do vocabulário → un.
+	for _, par := range [][2]string{{"Leite", "ml"}, {"Papel", "pct"}} {
+		id, err := s.SalvarGrupo(GrupoItem{Nome: par[0], UnidadeBase: par[1]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var base string
+		if err := s.C.QueryRow("SELECT base_unit FROM item_groups WHERE id=?", id).Scan(&base); err != nil {
+			t.Fatal(err)
+		}
+		esperado := "un"
+		if par[1] == "ml" {
+			esperado = "L"
+		}
+		if base != esperado {
+			t.Errorf("%q: base_unit = %q, esperava %q", par[1], base, esperado)
+		}
+	}
+	// Nome duplicado dá mensagem amigável.
+	if _, err := s.SalvarGrupo(GrupoItem{Nome: "Café Torrado"}); err == nil || !strings.Contains(err.Error(), "já existe um item genérico") {
+		t.Fatalf("duplicata: %v", err)
+	}
+	// Edição: essencial vira extra e o NumProdutos conta os SKUs vinculados.
+	if _, err := s.SalvarGrupo(GrupoItem{ID: gid, Nome: "Café Torrado", CategoriaID: 4, UnidadeBase: "kg", Essencial: false}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SalvarProduto(Produto{Nome: "Café Pilão 500g", GrupoID: gid, PackSize: 500, PackUnit: "g"}); err != nil {
+		t.Fatal(err)
+	}
+	grupos, err = s.ListarGrupos("café")
+	if err != nil || len(grupos) != 1 || grupos[0].NumProdutos != 1 || grupos[0].Essencial {
+		t.Fatalf("busca/edição: %+v (%v)", grupos, err)
+	}
+	// Exclusão bloqueada com produto vinculado; liberada após desvincular.
+	if err := s.ExcluirGrupo(gid); err == nil || !strings.Contains(err.Error(), "mescle-o ou desvincule-os") {
+		t.Fatalf("exclusão com vínculo: %v", err)
+	}
+	if _, err := s.C.Exec("UPDATE products SET group_id=NULL WHERE group_id=?", gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ExcluirGrupo(gid); err != nil {
+		t.Fatalf("exclusão sem vínculo: %v", err)
+	}
+}
+
+func TestGrupoPorNomeOuCriarComIdempotente(t *testing.T) {
+	s := montar(t)
+	g1, err := GrupoPorNomeOuCriarCom(s.C, "Leite Integral", 3, "ml", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Segunda chamada com essencial diferente: mesmo id, essencial original preservado.
+	g2, err := GrupoPorNomeOuCriarCom(s.C, "Leite Integral", 0, "L", false)
+	if err != nil || g2 != g1 {
+		t.Fatalf("upsert não idempotente: %d != %d (%v)", g2, g1, err)
+	}
+	var base string
+	var essencial bool
+	if err := s.C.QueryRow("SELECT base_unit, essential FROM item_groups WHERE id=?", g1).Scan(&base, &essencial); err != nil || base != "L" || !essencial {
+		t.Fatalf("edição manual sobrescrita: %q essencial=%v (%v)", base, essencial, err)
+	}
+}
+
+func TestMesclarGrupos(t *testing.T) {
+	s := montar(t)
+	origem, err := s.SalvarGrupo(GrupoItem{Nome: "Café"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	destino, err := s.SalvarGrupo(GrupoItem{Nome: "Café Torrado"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := s.SalvarProduto(Produto{Nome: "Café Pilão 500g", GrupoID: origem})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MesclarGrupos(origem, destino); err != nil {
+		t.Fatal(err)
+	}
+	var gid int64
+	if err := s.C.QueryRow("SELECT group_id FROM products WHERE id=?", pid).Scan(&gid); err != nil || gid != destino {
+		t.Fatalf("SKU não moveu: grupo %d (%v)", gid, err)
+	}
+	if n := contar(t, s, "SELECT COUNT(*) FROM item_groups WHERE id=?", origem); n != 0 {
+		t.Fatal("grupo de origem não foi removido")
+	}
+	if err := s.MesclarGrupos(destino, destino); err == nil {
+		t.Fatal("origem == destino deveria falhar")
+	}
+}
+
+func TestExcluirCategoriaBloqueadaPorGrupo(t *testing.T) {
+	s := montar(t)
+	if _, err := s.SalvarGrupo(GrupoItem{Nome: "Hortifruti Genérico", CategoriaID: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ExcluirCategoria(1); err == nil || !strings.Contains(err.Error(), "item(ns) genérico(s)") {
+		t.Fatalf("categoria com grupo deveria bloquear: %v", err)
+	}
+}
+
+func TestMesclarProdutosCopiaGrupoEEmbalagem(t *testing.T) {
+	s := montar(t)
+	g1, err := s.SalvarGrupo(GrupoItem{Nome: "Café Torrado"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g2, err := s.SalvarGrupo(GrupoItem{Nome: "Outro Grupo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origem, err := s.SalvarProduto(Produto{Nome: "Café A", GrupoID: g1, PackSize: 500, PackUnit: "g"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	destino, err := s.SalvarProduto(Produto{Nome: "Café B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MesclarProdutos(origem, destino); err != nil {
+		t.Fatal(err)
+	}
+	var gid int64
+	var pack float64
+	var un string
+	if err := s.C.QueryRow("SELECT group_id, pack_size, pack_unit FROM products WHERE id=?", destino).Scan(&gid, &pack, &un); err != nil || gid != g1 || pack != 500 || un != "g" {
+		t.Fatalf("grupo/embalagem não copiados: %d %v %q (%v)", gid, pack, un, err)
+	}
+	// Destino que JÁ tem grupo e embalagem não perde os seus.
+	origem2, err := s.SalvarProduto(Produto{Nome: "Café C", GrupoID: g1, PackSize: 500, PackUnit: "g"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	destino2, err := s.SalvarProduto(Produto{Nome: "Café D", GrupoID: g2, PackSize: 1, PackUnit: "L"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MesclarProdutos(origem2, destino2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.C.QueryRow("SELECT group_id, pack_size, pack_unit FROM products WHERE id=?", destino2).Scan(&gid, &pack, &un); err != nil || gid != g2 || pack != 1 || un != "L" {
+		t.Fatalf("grupo/embalagem do destino sobrescritos: %d %v %q (%v)", gid, pack, un, err)
+	}
+}
+
+func TestDetalhesComPreencheSemSobrescrever(t *testing.T) {
+	s := montar(t)
+	gid, err := s.SalvarGrupo(GrupoItem{Nome: "Café Torrado"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := s.SalvarProduto(Produto{Nome: "Café X"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Produto existente sem grupo/embalagem: o upsert completa.
+	got, err := ProdutoPorNomeOuCriarComDetalhesCom(s.C, "Café X", 0, "un", gid, 500, "g")
+	if err != nil || got != pid {
+		t.Fatalf("upsert criou duplicata: %d != %d (%v)", got, pid, err)
+	}
+	var g int64
+	var pack float64
+	var un string
+	if err := s.C.QueryRow("SELECT group_id, pack_size, pack_unit FROM products WHERE id=?", pid).Scan(&g, &pack, &un); err != nil || g != gid || pack != 500 || un != "g" {
+		t.Fatalf("não completou: %d %v %q (%v)", g, pack, un, err)
+	}
+	// Segunda passada com valores diferentes: edição manual prévia fica intacta.
+	if _, err := ProdutoPorNomeOuCriarComDetalhesCom(s.C, "Café X", 0, "un", 0, 250, "g"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.C.QueryRow("SELECT group_id, pack_size FROM products WHERE id=?", pid).Scan(&g, &pack); err != nil || g != gid || pack != 500 {
+		t.Fatalf("sobrescreveu: %d %v (%v)", g, pack, err)
+	}
+	// Nome novo nasce com grupo e embalagem.
+	novo, err := ProdutoPorNomeOuCriarComDetalhesCom(s.C, "Café Y", 0, "un", gid, 250, "g")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.C.QueryRow("SELECT group_id, pack_size, pack_unit FROM products WHERE id=?", novo).Scan(&g, &pack, &un); err != nil || g != gid || pack != 250 || un != "g" {
+		t.Fatalf("produto novo sem detalhes: %d %v %q (%v)", g, pack, un, err)
+	}
+}
+
+func TestSalvarProdutoValidaEmbalagem(t *testing.T) {
+	s := montar(t)
+	if _, err := s.SalvarProduto(Produto{Nome: "A", PackSize: -1}); err == nil {
+		t.Fatal("tamanho negativo deveria falhar")
+	}
+	if _, err := s.SalvarProduto(Produto{Nome: "B", PackSize: 500, PackUnit: "cx"}); err == nil {
+		t.Fatal("unidade de embalagem fora do vocabulário deveria falhar")
+	}
+	pid, err := s.SalvarProduto(Produto{Nome: "C", PackSize: 500, PackUnit: "G"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var un string
+	if err := s.C.QueryRow("SELECT pack_unit FROM products WHERE id=?", pid).Scan(&un); err != nil || un != "g" {
+		t.Fatalf("unidade não normalizada: %q (%v)", un, err)
+	}
+	// Tamanho 0 limpa a unidade.
+	if _, err := s.SalvarProduto(Produto{ID: pid, Nome: "C", PackSize: 0, PackUnit: "g"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.C.QueryRow("SELECT pack_unit FROM products WHERE id=?", pid).Scan(&un); err != nil || un != "" {
+		t.Fatalf("pack_size 0 deveria limpar pack_unit: %q (%v)", un, err)
+	}
+}
+
+// TestListarProdutosParaIA: relevância (frequência + recência nos últimos 180 dias),
+// não ordem alfabética — o corte de 200 não pode esconder o que o usuário compra.
+func TestListarProdutosParaIA(t *testing.T) {
+	s := montar(t)
+	semCompras, err := s.SalvarProduto(Produto{Nome: "AAA Sem Compras"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frequente, err := s.SalvarProduto(Produto{Nome: "ZZZ Frequente"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	antigo, err := s.SalvarProduto(Produto{Nome: "MMM Antigo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recente := time.Now().AddDate(0, 0, -10).Format("2006-01-02T15:04")
+	foraDaJanela := time.Now().AddDate(0, 0, -200).Format("2006-01-02T15:04")
+	for i := 0; i < 3; i++ {
+		if _, err := s.C.Exec(`INSERT INTO purchases (purchased_at, total_cents, source, status) VALUES (?, 100, 'manual', 'confirmed')`, recente); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.C.Exec(`INSERT INTO items (purchase_id, product_id, raw_name, unit_price_cents, total_cents)
+			VALUES ((SELECT MAX(id) FROM purchases), ?, 'X', 100, 100)`, frequente); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Compra antiga (fora dos 180 dias) e rascunho não contam como frequência.
+	for _, par := range []struct {
+		pid    int64
+		data   string
+		status string
+	}{{antigo, foraDaJanela, "confirmed"}, {semCompras, recente, "review"}} {
+		if _, err := s.C.Exec(`INSERT INTO purchases (purchased_at, total_cents, source, status) VALUES (?, 100, 'manual', ?)`, par.data, par.status); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.C.Exec(`INSERT INTO items (purchase_id, product_id, raw_name, unit_price_cents, total_cents)
+			VALUES ((SELECT MAX(id) FROM purchases), ?, 'X', 100, 100)`, par.pid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lista, err := s.ListarProdutosParaIA(200)
+	if err != nil || len(lista) != 3 {
+		t.Fatalf("lista: %v (%v)", lista, err)
+	}
+	if lista[0].ID != frequente {
+		t.Fatalf("mais frequente deveria vir primeiro: %+v", lista)
+	}
+	// Empate em 0 compras recentes: id DESC (MMM antes de AAA), não alfabético.
+	if lista[1].ID != antigo || lista[2].ID != semCompras {
+		t.Fatalf("desempate por id DESC falhou: %+v", lista)
+	}
+	uma, err := s.ListarProdutosParaIA(1)
+	if err != nil || len(uma) != 1 || uma[0].ID != frequente {
+		t.Fatalf("limite não respeitado: %+v (%v)", uma, err)
 	}
 }

@@ -37,7 +37,7 @@ func TestListasVaziasViramArrayNoJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	listas["RankingMercados"], err = ana.RankingMercados()
+	listas["RankingMercados"], err = ana.RankingMercados(0)
 	if err != nil {
 		t.Fatal(err)
 	}

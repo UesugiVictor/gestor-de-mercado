@@ -3,6 +3,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -22,6 +24,22 @@ type Config struct {
 	// Cotação só para EXIBIR a estimativa em reais (a conta Google cobra em BRL na taxa
 	// dela + impostos); o orçamento interno continua em US$.
 	CotacaoDolarBRL float64 `json:"cotacao_dolar_brl"`
+	// Captura rápida do navegador: listener só em 127.0.0.1; o token autentica o
+	// bookmarklet (segredo vive aqui, nunca no banco nem em exportações).
+	PortaCaptura int    `json:"porta_captura"` // padrão 47821; 0 usa padrão
+	TokenCaptura string `json:"token_captura"` // 32 bytes aleatórios em hex (64 caracteres)
+}
+
+// PortaCapturaPadrao é a porta do listener local de captura.
+const PortaCapturaPadrao = 47821
+
+// GerarTokenCaptura sorteia 32 bytes aleatórios e devolve em hex (64 caracteres).
+func GerarTokenCaptura() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("não consegui gerar o token de captura: %w", err)
+	}
+	return hex.EncodeToString(b), nil
 }
 
 func Padrao() Config {
@@ -31,6 +49,7 @@ func Padrao() Config {
 		BaseURL:            "https://api.deepseek.com",
 		OrcamentoMensalUSD: 2.0,
 		CotacaoDolarBRL:    5.5,
+		PortaCaptura:       PortaCapturaPadrao,
 	}
 }
 
@@ -52,6 +71,7 @@ func Carregar(pasta string) (Config, error) {
 	caminho := filepath.Join(pasta, "config.json")
 	dados, err := os.ReadFile(caminho)
 	if os.IsNotExist(err) {
+		completarCaptura(pasta, &c, true)
 		return c, nil
 	}
 	if err != nil {
@@ -63,7 +83,11 @@ func Carregar(pasta string) (Config, error) {
 		if err := os.Rename(caminho, backup); err != nil {
 			backup = ""
 		}
-		return Padrao(), &ErrConfigCorrompido{Backup: backup}
+		c = Padrao()
+		// Token só em memória: recriar o config.json aqui apagaria o sinal de que o
+		// usuário precisa reconfigurar (o próximo SalvarConfig persiste o token).
+		completarCaptura(pasta, &c, false)
+		return c, &ErrConfigCorrompido{Backup: backup}
 	}
 	if c.Provedor == "" {
 		c.Provedor = "gemini"
@@ -74,7 +98,27 @@ func Carregar(pasta string) (Config, error) {
 	if c.CotacaoDolarBRL <= 0 {
 		c.CotacaoDolarBRL = 5.5
 	}
+	completarCaptura(pasta, &c, true)
 	return c, nil
+}
+
+// completarCaptura garante porta válida e token de captura. Persiste o token novo no
+// config.json (troca atômica); diretório read-only não pode trancar a abertura — nesse
+// caso o token segue só em memória.
+func completarCaptura(pasta string, c *Config, persistir bool) {
+	if c.PortaCaptura <= 0 || c.PortaCaptura > 65535 {
+		c.PortaCaptura = PortaCapturaPadrao
+	}
+	if c.TokenCaptura == "" {
+		token, err := GerarTokenCaptura()
+		if err != nil {
+			return
+		}
+		c.TokenCaptura = token
+		if persistir {
+			_ = Salvar(pasta, *c)
+		}
+	}
 }
 
 func Salvar(pasta string, c Config) error {

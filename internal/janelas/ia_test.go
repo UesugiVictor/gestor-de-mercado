@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"gestor/internal/catalogo"
 	"gestor/internal/compras"
 	"gestor/internal/config"
 	"gestor/internal/extracao"
@@ -232,5 +233,98 @@ func TestSugerirClassificacaoUsaRetratoDaConfig(t *testing.T) {
 	compra := compras.Compra{Itens: []compras.Item{{NomeBruto: "X"}}}
 	if st := app.sugerirClassificacao(&compra); !strings.Contains(st, "desligada") || len(f.pedidos) != 0 {
 		t.Fatalf("IA desligada chamou o classificador: %q, %d pedidos", st, len(f.pedidos))
+	}
+}
+
+// TestSugerirClassificacaoGruposEEmbalagem: propostas de grupo (id existente ou nome
+// novo), embalagem e essencial são validadas e aplicadas; ids inventados e valores
+// implausíveis são descartados sem derrubar o resto da sugestão.
+func TestSugerirClassificacaoGruposEEmbalagem(t *testing.T) {
+	app := novoAppTeste(t)
+	gid, err := app.cat.SalvarGrupo(catalogo.GrupoItem{Nome: "Leite Integral", UnidadeBase: "L", Essencial: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cats, err := app.cat.ListarCategorias()
+	if err != nil || len(cats) == 0 {
+		t.Fatalf("categorias: %v", err)
+	}
+	catID := cats[0].ID
+	extra := false
+	f := &classificadorFalso{responde: func(p extracao.PedidoClassificacao) []extracao.Sugestao {
+		return []extracao.Sugestao{
+			{Nome: "CAFE PILAO 500G", CategoriaID: catID, NomeProduto: "Café Pilão 500g",
+				NomeGrupo: "Café Torrado", Essencial: &extra, PackSize: 500, PackUnit: "G"},
+			{Nome: "LEIT INT X 1L", CategoriaID: catID, NomeProduto: "Leite X 1L",
+				GrupoID: gid, PackSize: 1, PackUnit: "L"},
+			{Nome: "ITEM RUIM", NomeProduto: "Item Ruim", GrupoID: 99999, NomeGrupo: "Grupo Inventado",
+				PackSize: 200000, PackUnit: "cx"},
+		}
+	}}
+	c := configValida()
+	if err := app.SalvarConfig(c); err != nil {
+		t.Fatal(err)
+	}
+	app.fabricaIA = func(config.Config) extracao.Classificador { return f }
+	compra := compras.Compra{Itens: []compras.Item{
+		{NomeBruto: "CAFE PILAO 500G"},
+		{NomeBruto: "LEIT INT X 1L"},
+		{NomeBruto: "ITEM RUIM"},
+	}}
+	status := app.sugerirClassificacao(&compra)
+	if !strings.Contains(status, "3 sugestão") {
+		t.Fatalf("status: %q", status)
+	}
+	// O grupo existente foi no pedido (a IA pode apontá-lo pelo id).
+	if len(f.pedidos) != 1 || len(f.pedidos[0].Grupos) != 1 || f.pedidos[0].Grupos[0].ID != gid {
+		t.Fatalf("grupos não foram no pedido: %+v", f.pedidos)
+	}
+	cafe := compra.Itens[0]
+	if cafe.NovoProdutoNome != "Café Pilão 500g" || cafe.NovoGrupoNome != "Café Torrado" ||
+		cafe.NovoPackSize != 500 || cafe.NovoPackUnit != "g" || cafe.NovoEssencial || !cafe.SugestaoIA {
+		t.Fatalf("proposta do café errada: %+v", cafe)
+	}
+	leite := compra.Itens[1]
+	if leite.GrupoID != gid || leite.NovoGrupoNome != "" || leite.NovoPackSize != 1 || leite.NovoPackUnit != "L" {
+		t.Fatalf("grupo existente/embalagem do leite errados: %+v", leite)
+	}
+	ruim := compra.Itens[2]
+	if ruim.GrupoID != 0 || ruim.NovoPackSize != 0 || ruim.NovoPackUnit != "" {
+		t.Fatalf("id inventado/embalagem implausível passaram: %+v", ruim)
+	}
+	if ruim.NovoGrupoNome != "Grupo Inventado" || !ruim.NovoEssencial {
+		t.Fatalf("nome_grupo válido deveria ficar (essencial default true): %+v", ruim)
+	}
+}
+
+// TestSugerirAgoraLimpaPropostasDeGrupo: reavaliação limpa grupo/embalagem propostos
+// pela IA anterior, mas preserva o que o usuário ligou manualmente.
+func TestSugerirAgoraLimpaPropostasDeGrupo(t *testing.T) {
+	f := &classificadorFalso{} // responde nil: nenhuma sugestão nova
+	app := appComIAFalsa(t, f)
+	pid, err := app.cat.SalvarProduto(catalogo.Produto{Nome: "Produto Manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := app.comp.Criar(compras.Compra{Data: "2026-12-14T10:00", Origem: "qrcode", Status: "review", TotalCentavos: 100,
+		Itens: []compras.Item{
+			{NomeBruto: "ITEM IA", Quantidade: 1, TotalCentavos: 100, SugestaoIA: true,
+				NovoProdutoNome: "Proposto IA", NovoGrupoNome: "Grupo IA", NovoPackSize: 500, NovoPackUnit: "g", NovoEssencial: false},
+			{NomeBruto: "ITEM MANUAL", ProdutoID: pid, Quantidade: 1, TotalCentavos: 0},
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := app.SugerirAgora(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ia := r.Compra.Itens[0]
+	if ia.ProdutoID != 0 || ia.NovoProdutoNome != "" || ia.GrupoID != 0 || ia.NovoGrupoNome != "" ||
+		ia.NovoPackSize != 0 || ia.NovoPackUnit != "" || ia.SugestaoIA {
+		t.Fatalf("propostas de IA não foram limpas: %+v", ia)
+	}
+	if r.Compra.Itens[1].ProdutoID != pid {
+		t.Fatalf("vínculo manual perdido: %+v", r.Compra.Itens[1])
 	}
 }

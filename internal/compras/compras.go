@@ -30,6 +30,12 @@ type Item struct {
 	Cor                   string  `json:"cor"`
 	SugestaoIA            bool    `json:"sugestao_ia"`       // sugestão não confirmada pelo usuário
 	NovoProdutoNome       string  `json:"novo_produto_nome"` // nome canônico proposto pela IA; criado ao confirmar
+	GrupoID               int64   `json:"grupo_id"`
+	GrupoNome             string  `json:"grupo_nome"`
+	NovoGrupoNome         string  `json:"novo_grupo_nome"` // item genérico proposto; criado ao confirmar
+	NovoPackSize          float64 `json:"novo_pack_size"`
+	NovoPackUnit          string  `json:"novo_pack_unit"`
+	NovoEssencial         bool    `json:"novo_essencial"`
 }
 
 type Compra struct {
@@ -230,9 +236,11 @@ func (s *Servico) Criar(c Compra) (int64, error) {
 			prod = i.ProdutoID
 		}
 		if _, err := tx.Exec(`INSERT INTO items
-			(purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents, category_id, sugestao_ia, novo_produto_nome)
-			VALUES (?,?,?,?,?,?,?,?,?,?)`,
-			id, prod, i.NomeBruto, i.Quantidade, i.Unidade, i.PrecoUnitarioCentavos, i.TotalCentavos, cat, i.SugestaoIA, i.NovoProdutoNome); err != nil {
+			(purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents, category_id, sugestao_ia, novo_produto_nome,
+			 novo_grupo_nome, novo_pack_size, novo_pack_unit, novo_essencial)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			id, prod, i.NomeBruto, i.Quantidade, i.Unidade, i.PrecoUnitarioCentavos, i.TotalCentavos, cat, i.SugestaoIA, i.NovoProdutoNome,
+			i.NovoGrupoNome, i.NovoPackSize, i.NovoPackUnit, i.NovoEssencial); err != nil {
 			return 0, err
 		}
 	}
@@ -242,7 +250,7 @@ func (s *Servico) Criar(c Compra) (int64, error) {
 	return id, nil
 }
 
-const consultaCompra = `SELECT p.id, COALESCE(p.store_id,0), COALESCE(s.name,''), p.purchased_at,
+const consultaCompra = `SELECT p.id, COALESCE(p.store_id,0), COALESCE(NULLIF(s.nickname,''), s.name, ''), p.purchased_at,
 	p.total_cents, p.discount_cents, COALESCE(p.payment_method,''), COALESCE(p.access_key,''),
 	p.source, p.status, COALESCE(p.receipt_image_path,''), COALESCE(p.raw_extraction,''), COALESCE(p.notes,'')
 	FROM purchases p LEFT JOIN stores s ON s.id = p.store_id`
@@ -258,11 +266,13 @@ func (s *Servico) Obter(id int64) (Compra, error) {
 	c.Itens = []Item{}
 	rows, err := s.C.Query(`SELECT i.id, i.purchase_id, COALESCE(i.product_id,0), COALESCE(pr.canonical_name,''),
 		i.raw_name, i.quantity, i.unit, i.unit_price_cents, i.total_cents,
-		COALESCE(i.category_id, pr.category_id, 0), COALESCE(c.name,''), COALESCE(c.color,''), i.sugestao_ia,
-		i.novo_produto_nome
+		COALESCE(i.category_id, pr.category_id, g.category_id, 0), COALESCE(c.name,''), COALESCE(c.color,''), i.sugestao_ia,
+		i.novo_produto_nome, COALESCE(pr.group_id,0), COALESCE(g.name,''),
+		i.novo_grupo_nome, i.novo_pack_size, i.novo_pack_unit, i.novo_essencial
 		FROM items i
 		LEFT JOIN products pr ON pr.id = i.product_id
-		LEFT JOIN categories c ON c.id = COALESCE(i.category_id, pr.category_id)
+		LEFT JOIN item_groups g ON g.id = pr.group_id
+		LEFT JOIN categories c ON c.id = COALESCE(i.category_id, pr.category_id, g.category_id)
 		WHERE i.purchase_id=? ORDER BY i.id`, id)
 	if err != nil {
 		return c, err
@@ -272,7 +282,8 @@ func (s *Servico) Obter(id int64) (Compra, error) {
 		var i Item
 		if err := rows.Scan(&i.ID, &i.CompraID, &i.ProdutoID, &i.ProdutoNome, &i.NomeBruto, &i.Quantidade,
 			&i.Unidade, &i.PrecoUnitarioCentavos, &i.TotalCentavos, &i.CategoriaID, &i.CategoriaNome, &i.Cor, &i.SugestaoIA,
-			&i.NovoProdutoNome); err != nil {
+			&i.NovoProdutoNome, &i.GrupoID, &i.GrupoNome,
+			&i.NovoGrupoNome, &i.NovoPackSize, &i.NovoPackUnit, &i.NovoEssencial); err != nil {
 			return c, err
 		}
 		c.Itens = append(c.Itens, i)
@@ -282,7 +293,7 @@ func (s *Servico) Obter(id int64) (Compra, error) {
 
 // Listar devolve compras do mês ("2006-01") ou as últimas 200 se mes vazio.
 func (s *Servico) Listar(mes string) ([]Resumo, error) {
-	q := `SELECT p.id, p.purchased_at, COALESCE(s.name,''), p.total_cents, p.status, p.source,
+	q := `SELECT p.id, p.purchased_at, COALESCE(NULLIF(s.nickname,''), s.name, ''), p.total_cents, p.status, p.source,
 		(SELECT COUNT(*) FROM items i WHERE i.purchase_id = p.id)
 		FROM purchases p LEFT JOIN stores s ON s.id = p.store_id`
 	args := []any{}
@@ -336,9 +347,10 @@ func (s *Servico) Confirmar(c Compra) error {
 	if err := prepararTotais(&c); err != nil {
 		return err
 	}
-	// Produtos sugeridos pela IA nascem AQUI, na confirmação (aprovação humana). Nome
-	// exato já existente vira vínculo, não produto novo.
+	// Produtos e itens genéricos sugeridos pela IA nascem AQUI, na confirmação (aprovação
+	// humana). Nome exato já existente vira vínculo, não registro novo.
 	criados := map[string]int64{}
+	gruposCriados := map[string]int64{}
 	for i := range c.Itens {
 		it := &c.Itens[i]
 		nome := strings.TrimSpace(it.NovoProdutoNome)
@@ -353,7 +365,23 @@ func (s *Servico) Confirmar(c Compra) error {
 		if it.Unidade == "kg" || it.Unidade == "L" {
 			un = it.Unidade
 		}
-		id, err := catalogo.ProdutoPorNomeOuCriarCom(tx, nome, it.CategoriaID, un)
+		nomeGrupo := strings.TrimSpace(it.NovoGrupoNome)
+		if it.GrupoID == 0 && nomeGrupo != "" {
+			if gid, ok := gruposCriados[nomeGrupo]; ok {
+				it.GrupoID = gid
+			} else {
+				unBase := it.Unidade
+				if it.NovoPackSize > 0 {
+					unBase = it.NovoPackUnit
+				}
+				gid, err := catalogo.GrupoPorNomeOuCriarCom(tx, nomeGrupo, it.CategoriaID, unBase, it.NovoEssencial)
+				if err != nil {
+					return err
+				}
+				it.GrupoID, gruposCriados[nomeGrupo] = gid, gid
+			}
+		}
+		id, err := catalogo.ProdutoPorNomeOuCriarComDetalhesCom(tx, nome, it.CategoriaID, un, it.GrupoID, it.NovoPackSize, it.NovoPackUnit)
 		if err != nil {
 			return err
 		}
@@ -377,10 +405,12 @@ func (s *Servico) Confirmar(c Compra) error {
 		if i.ProdutoID > 0 {
 			prod = i.ProdutoID
 		}
-		// sugestao_ia volta a 0: o usuário revisou e confirmou, não é mais sugestão.
+		// sugestao_ia volta a 0 e as propostas nascem como registros reais acima: o
+		// usuário revisou e confirmou, não é mais sugestão.
 		if _, err := tx.Exec(`INSERT INTO items
-			(purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents, category_id, sugestao_ia, novo_produto_nome)
-			VALUES (?,?,?,?,?,?,?,?,0,'')`,
+			(purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents, category_id, sugestao_ia, novo_produto_nome,
+			 novo_grupo_nome, novo_pack_size, novo_pack_unit, novo_essencial)
+			VALUES (?,?,?,?,?,?,?,?,0,'','',0,'',1)`,
 			c.ID, prod, i.NomeBruto, i.Quantidade, i.Unidade, i.PrecoUnitarioCentavos, i.TotalCentavos, cat); err != nil {
 			return err
 		}

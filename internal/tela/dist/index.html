@@ -23,6 +23,10 @@
           <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/></svg>
           <span>Principal</span>
         </button>
+        <button class="nav-btn" data-page="analises" onclick="switchPage('analises')">
+          <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M7 15v3"/><path d="M11 11v7"/><path d="M15 7v11"/><path d="M19 4v14"/></svg>
+          <span>Análises</span>
+        </button>
         <button class="nav-btn" data-page="compras" onclick="switchPage('compras')">
           <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4Z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
           <span>Compras</span>
@@ -53,13 +57,50 @@
         </div>
         <div class="cards" id="dash-cards"></div>
         <div class="panel">
-          <h2>Gastos por categoria</h2>
+          <div class="panel-head">
+            <h2>Gastos por categoria</h2>
+            <button class="btn btn-mini" onclick="abrirModalMetas()" title="Meta mensal total e metas por categoria">🎯 Metas</button>
+          </div>
           <div id="dash-barras" class="barras"></div>
           <div id="dash-desconto" class="muted" style="display:none;margin-top:8px"></div>
         </div>
         <div class="panel">
+          <h2>Evolução mensal</h2>
+          <div id="dash-evolucao"></div>
+        </div>
+        <div class="panel">
           <h2>Últimas compras do mês</h2>
           <div id="dash-ultimas"></div>
+        </div>
+      </section>
+
+      <!-- ANÁLISES -->
+      <section class="page" id="page-analises">
+        <div class="page-head">
+          <h1>Análises</h1>
+          <select id="analises-janela" class="input" onchange="carregarAnalises()">
+            <option value="30">Últimos 30 dias</option>
+            <option value="90" selected>90 dias (padrão)</option>
+            <option value="180">180 dias</option>
+            <option value="365">1 ano</option>
+            <option value="0">Tudo</option>
+          </select>
+        </div>
+        <div class="panel">
+          <h2>Pareto — os itens que mais puxam seu gasto</h2>
+          <p class="muted">Top 20 por gasto na janela (item genérico quando existe, senão produto/nome cru).
+            O % é sobre o gasto total da janela; clique num item com família para abrir o comparativo de preços.</p>
+          <div id="tabela-pareto"></div>
+        </div>
+        <div class="panel">
+          <h2>Inflação pessoal</h2>
+          <div id="inflacao-resumo" class="muted" style="margin-bottom:10px"></div>
+          <div id="tabela-inflacao"></div>
+        </div>
+        <div class="panel">
+          <h2>Formato das compras — grandes vs. picadas</h2>
+          <div id="frequencia-resumo" class="muted" style="margin-bottom:10px"></div>
+          <div id="tabela-frequencia"></div>
         </div>
       </section>
 
@@ -70,8 +111,9 @@
           <div class="acoes">
             <select id="compras-mes" class="input" onchange="carregarCompras()"></select>
             <button class="btn" onclick="novaCompraManual()">+ Nova compra manual</button>
-            <button class="btn" onclick="document.getElementById('arquivo-foto').click()">📷 Importar foto da nota</button>
-            <button class="btn" onclick="abrirModalChave()" title="Usar a chave de 44 dígitos impressa na nota">🔑 Chave de acesso</button>
+            <button class="btn" onclick="document.getElementById('arquivo-foto').click()">📷 Foto</button>
+            <button class="btn" onclick="abrirModalChave()" title="Chave de 44 dígitos impressa na nota ou URL do QR (.gov.br)">🔑 Chave / URL</button>
+            <button class="btn btn-accent" onclick="abrirColarHTML()">📋 Colar HTML</button>
             <input type="file" id="arquivo-foto" accept="image/*" style="display:none" onchange="importarArquivo(this.files[0]); this.value=''" />
           </div>
         </div>
@@ -151,27 +193,63 @@
         <div class="page-head">
           <h1>Produtos e categorias</h1>
           <div class="acoes">
-            <input id="produtos-busca" class="input" placeholder="Buscar produto ou EAN…" oninput="carregarProdutos()" />
-            <button class="btn btn-accent" onclick="abrirModalProduto()">+ Produto</button>
+            <input id="produtos-busca" class="input" placeholder="Buscar produto, EAN ou família…" oninput="carregarProdutos()" />
+            <button class="btn btn-accent" id="btn-novo-produto" onclick="abrirModalProduto()">+ Produto</button>
+            <button class="btn btn-accent" id="btn-novo-grupo" style="display:none" onclick="abrirModalGrupo()">+ Item genérico</button>
           </div>
         </div>
-        <div class="panel">
-          <div class="panel-head"><h2>Categorias</h2><button class="btn btn-mini" onclick="abrirModalCategoria()">+ Categoria</button></div>
-          <div id="lista-categorias" class="chips"></div>
+        <div class="abas">
+          <button class="aba-btn" id="aba-btn-grupos" onclick="trocarAbaProdutos('grupos')">Itens Genéricos (Famílias)</button>
+          <button class="aba-btn active" id="aba-btn-produtos" onclick="trocarAbaProdutos('produtos')">Produtos (SKUs)</button>
         </div>
-        <div class="panel"><div id="tabela-produtos"></div></div>
+        <div id="aba-grupos" style="display:none">
+          <div class="panel">
+            <p class="muted">O item genérico é a família sem marca nem tamanho ("Leite Integral", "Café Torrado").
+              As marcas/SKUs abaixo se agrupam nele para comparar preços entre mercados na mesma base (R$/kg, R$/L, R$/un).</p>
+            <div id="tabela-grupos"></div>
+          </div>
+        </div>
+        <div id="aba-produtos">
+          <div class="panel">
+            <div class="panel-head"><h2>Categorias</h2><button class="btn btn-mini" onclick="abrirModalCategoria()">+ Categoria</button></div>
+            <div id="lista-categorias" class="chips"></div>
+          </div>
+          <div class="panel"><div id="tabela-produtos"></div></div>
+        </div>
       </section>
 
       <!-- MERCADOS -->
       <section class="page" id="page-mercados">
         <div class="page-head">
           <h1>Mercados</h1>
-          <button class="btn btn-accent" onclick="abrirModalMercado()">+ Mercado</button>
+          <div class="acoes">
+            <select id="mercados-janela" class="input" onchange="carregarMercados()">
+              <option value="30">Últimos 30 dias</option>
+              <option value="90" selected>90 dias (padrão)</option>
+              <option value="180">180 dias</option>
+              <option value="365">1 ano</option>
+              <option value="0">Tudo</option>
+            </select>
+            <button class="btn btn-accent" onclick="abrirModalMercado()">+ Mercado</button>
+          </div>
         </div>
-        <div class="panel"><div id="tabela-mercados"></div></div>
         <div class="panel">
-          <h2>Onde você mais compra</h2>
+          <h2>Onde sai mais barato — índice de cesta equivalente</h2>
+          <p class="muted">Compara os mesmos itens genéricos entre mercados, na mesma unidade-base (R$/kg, R$/L, R$/un),
+            ponderado pelo quanto você gasta em cada um. Negativo = mais barato que a média dos mercados.</p>
+          <div id="tabela-indice"></div>
+        </div>
+        <div class="panel">
+          <h2>Melhor mercado por categoria</h2>
+          <div id="tabela-categoria-mercados"></div>
+        </div>
+        <div class="panel">
+          <h2>Volume e descontos</h2>
           <div id="tabela-ranking"></div>
+        </div>
+        <div class="panel">
+          <h2>Cadastro de mercados</h2>
+          <div id="tabela-mercados"></div>
         </div>
       </section>
 
@@ -217,6 +295,18 @@
           <div id="cfg-uso-erro" class="muted" style="margin-top:8px"></div>
         </div>
         <div class="panel">
+          <h2>Captura rápida no navegador (1 clique)</h2>
+          <p class="muted" id="cfg-captura-status"></p>
+          <div class="acoes" style="flex-wrap:wrap;margin:10px 0">
+            <a id="cfg-bookmarklet" class="btn btn-accent" href="#"
+               onclick="event.preventDefault(); toast('Arraste este botão para a barra de favoritos do navegador.', 'info');">📥 Enviar nota p/ Gestor</a>
+            <button class="btn" onclick="copiarBookmarklet()">Copiar código do bookmarklet</button>
+            <button class="btn" onclick="gerarNovoToken()">Gerar novo token</button>
+          </div>
+          <p class="muted">Abra a nota no navegador, passe o desafio da SEFAZ e clique no favorito.
+            No Chrome/Edge/Firefox envia direto; no Safari copia o HTML automaticamente para você colar com ⌘V.</p>
+        </div>
+        <div class="panel">
           <h2>Backup e exportação</h2>
           <p class="muted">Gera uma cópia consistente do banco (.db) no local que você escolher —
             abre em qualquer SQLite, mesmo com o app em uso. Não inclui as fotos das notas
@@ -240,8 +330,17 @@
       <div class="form-grid">
         <label>Nome <input id="mp-nome" class="input" placeholder="Leite Integral 1L" /></label>
         <label>Categoria <select id="mp-categoria" class="input"></select></label>
+        <label>Item genérico <select id="mp-grupo" class="input"></select></label>
         <label>Unidade padrão
           <select id="mp-unidade" class="input"><option>un</option><option>kg</option><option>L</option></select>
+        </label>
+        <label>Conteúdo da embalagem
+          <div class="linha">
+            <input id="mp-pack-size" type="number" step="any" min="0" class="input" placeholder="500" />
+            <select id="mp-pack-unit" class="input" style="max-width:90px">
+              <option value="">—</option><option>g</option><option>kg</option><option>ml</option><option>L</option><option>un</option>
+            </select>
+          </div>
         </label>
         <label>EAN <input id="mp-ean" class="input" placeholder="código de barras (opcional)" /></label>
       </div>
@@ -251,6 +350,73 @@
       <div class="acoes modal-acoes">
         <button class="btn" onclick="fecharModal('modal-produto')">Cancelar</button>
         <button class="btn btn-accent" onclick="salvarProduto()">Salvar</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal-grupo" style="display:none">
+    <div class="modal">
+      <h2 id="modal-grupo-titulo">Novo item genérico</h2>
+      <p class="muted">Família sem marca nem tamanho — ex.: "Leite Integral", "Café Torrado", "Peito de Frango".</p>
+      <div class="form-grid">
+        <label>Nome <input id="mg-nome" class="input" placeholder="Café Torrado" /></label>
+        <label>Categoria <select id="mg-categoria" class="input"></select></label>
+        <label>Unidade base
+          <select id="mg-unidade" class="input"><option>un</option><option>kg</option><option>L</option></select>
+        </label>
+        <label class="linha-check"><input type="checkbox" id="mg-essencial" checked /> Essencial (básico da casa)</label>
+      </div>
+      <div class="acoes modal-acoes">
+        <button class="btn" onclick="fecharModal('modal-grupo')">Cancelar</button>
+        <button class="btn btn-accent" onclick="salvarGrupo()">Salvar</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal-proposta" style="display:none">
+    <div class="modal">
+      <h2>Ajustar proposta do item</h2>
+      <p class="muted" id="proposta-produto-nome"></p>
+      <div class="form-grid">
+        <label>Item genérico <input id="pp-grupo" class="input" list="pp-grupos" placeholder="Café Torrado" /></label>
+        <datalist id="pp-grupos"></datalist>
+        <label>Conteúdo da embalagem
+          <div class="linha">
+            <input id="pp-pack-size" type="number" step="any" min="0" class="input" placeholder="500" />
+            <select id="pp-pack-unit" class="input" style="max-width:90px">
+              <option value="">—</option><option>g</option><option>kg</option><option>ml</option><option>L</option><option>un</option>
+            </select>
+          </div>
+        </label>
+        <label class="linha-check"><input type="checkbox" id="pp-essencial" /> Essencial (básico da casa)</label>
+      </div>
+      <div class="acoes modal-acoes">
+        <button class="btn" onclick="fecharModal('modal-proposta')">Cancelar</button>
+        <button class="btn btn-accent" onclick="salvarProposta()">Aplicar</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal-metas" style="display:none">
+    <div class="modal">
+      <h2>🎯 Metas de gasto</h2>
+      <p class="muted">A meta mensal total aparece no card do mês e como linha tracejada na evolução.
+        Metas por categoria são opcionais (0 = sem meta).</p>
+      <label>Meta mensal total (R$) <input id="meta-mensal" class="input" inputmode="decimal" placeholder="0,00" /></label>
+      <div id="metas-categorias" style="margin-top:12px"></div>
+      <div class="acoes modal-acoes">
+        <button class="btn" onclick="fecharModal('modal-metas')">Cancelar</button>
+        <button class="btn btn-accent" onclick="salvarMetas()">Salvar metas</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal-drilldown" style="display:none">
+    <div class="modal modal-largo">
+      <h2 id="drilldown-titulo">Categoria</h2>
+      <div id="drilldown-corpo"></div>
+      <div class="acoes modal-acoes">
+        <button class="btn" onclick="fecharModal('modal-drilldown')">Fechar</button>
       </div>
     </div>
   </div>
@@ -301,7 +467,7 @@
       <div class="acoes modal-acoes" style="flex-wrap:wrap">
         <button class="btn" onclick="fecharModal('modal-falha-qr')">Cancelar</button>
         <button class="btn" id="falha-qr-navegador" onclick="abrirConsultaFalha()">Abrir no navegador</button>
-        <button class="btn" onclick="abrirColarHTML()">Colar HTML da consulta</button>
+        <button class="btn" onclick="abrirColarHTML(true)">Colar HTML da consulta</button>
         <button class="btn" onclick="fecharModal('modal-falha-qr'); abrirModalChave()">Usar chave impressa</button>
         <button class="btn btn-accent" onclick="fecharModal('modal-falha-qr'); novaCompraManual()">Entrada manual</button>
       </div>
@@ -327,13 +493,27 @@
 
   <div class="modal-overlay" id="modal-chave" style="display:none">
     <div class="modal">
-      <h2>Chave de acesso impressa na nota</h2>
-      <p class="muted">Toda NFC-e imprime a chave de 44 dígitos ("Consulte a Chave de Acesso em…").
-        Cole ou digite abaixo — o app consulta a SEFAZ por ela, sem precisar ler o QR.</p>
-      <input id="chave-impressa" class="input" placeholder="3126 1204 6413 7604 …" />
+      <h2>Chave de acesso ou URL do QR</h2>
+      <p class="muted">Cole a chave de 44 dígitos impressa na nota ("Consulte a Chave de Acesso em…")
+        <strong>ou</strong> a URL completa do QR (portal .gov.br). O app decide sozinho e consulta a SEFAZ.</p>
+      <input id="chave-impressa" class="input" placeholder="3126 1204 6413 7604 … ou https://…gov.br/…" />
       <div class="acoes modal-acoes">
         <button class="btn" onclick="fecharModal('modal-chave')">Cancelar</button>
         <button class="btn btn-accent" onclick="importarPorChave()">Consultar SEFAZ</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal-mesclar" style="display:none">
+    <div class="modal">
+      <h2 id="modal-mesclar-titulo">Mesclar</h2>
+      <p class="muted" id="mesclar-aviso"></p>
+      <label>Permanece
+        <select id="mesclar-destino" class="input" onchange="atualizarAvisoMesclar()"></select>
+      </label>
+      <div class="acoes modal-acoes">
+        <button class="btn" onclick="fecharModal('modal-mesclar')">Cancelar</button>
+        <button class="btn btn-danger" onclick="confirmarMesclar()">Mesclar</button>
       </div>
     </div>
   </div>
@@ -359,11 +539,23 @@
 
   <script src="js/comum.js"></script>
   <script src="js/principal.js"></script>
+  <script src="js/analises.js"></script>
   <script src="js/compras.js"></script>
   <script src="js/catalogo.js"></script>
   <script src="js/configuracoes.js"></script>
   <script>
     document.addEventListener('DOMContentLoaded', async () => {
+      // Nota enviada pelo bookmarklet do navegador: abre direto o editor de revisão.
+      if (window.runtime && typeof window.runtime.EventsOn === 'function') {
+        window.runtime.EventsOn('nota:importada', async (imp) => {
+          if (imp && imp.compra) {
+            await recarregarBase();
+            abrirEditor(imp.compra, imp.aviso_ia);
+            toast('Nota recebida do navegador! Revise e confirme.', 'info');
+            if (imp.aviso) toast(imp.aviso, 'info', 9000);
+          }
+        });
+      }
       try {
         document.getElementById('sidebar-versao').textContent = 'v' + await chamar('Versao');
         await recarregarBase();

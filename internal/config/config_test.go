@@ -49,6 +49,50 @@ func TestSalvarAtomicoSemSobraDeTemp(t *testing.T) {
 	}
 }
 
+func TestCarregarGeraTokenCapturaNaPrimeiraAbertura(t *testing.T) {
+	pasta := t.TempDir()
+	c, err := Carregar(pasta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.TokenCaptura) != 64 {
+		t.Fatalf("token não gerado: %q", c.TokenCaptura)
+	}
+	if c.PortaCaptura != PortaCapturaPadrao {
+		t.Fatalf("porta padrão não aplicada: %d", c.PortaCaptura)
+	}
+	c2, err := Carregar(pasta)
+	if err != nil || c2.TokenCaptura != c.TokenCaptura {
+		t.Fatalf("token não persistiu entre aberturas: %q != %q (%v)", c2.TokenCaptura, c.TokenCaptura, err)
+	}
+}
+
+func TestCarregarPortaInvalidaVoltaAoPadrao(t *testing.T) {
+	pasta := t.TempDir()
+	if err := Salvar(pasta, Config{PortaCaptura: 70000}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Carregar(pasta)
+	if err != nil || c.PortaCaptura != PortaCapturaPadrao {
+		t.Fatalf("porta inválida não corrigida: %d (%v)", c.PortaCaptura, err)
+	}
+}
+
+func TestCarregarDiretorioReadOnlyNaoTranca(t *testing.T) {
+	pasta := t.TempDir()
+	if err := os.Chmod(pasta, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(pasta, 0700) })
+	c, err := Carregar(pasta)
+	if err != nil {
+		t.Fatalf("diretório read-only trancou a abertura: %v", err)
+	}
+	if len(c.TokenCaptura) != 64 {
+		t.Fatalf("token deveria existir em memória mesmo sem persistir: %q", c.TokenCaptura)
+	}
+}
+
 func TestCarregarCorrompidoPreservaCopiaEAbreComPadroes(t *testing.T) {
 	pasta := t.TempDir()
 	caminho := filepath.Join(pasta, "config.json")

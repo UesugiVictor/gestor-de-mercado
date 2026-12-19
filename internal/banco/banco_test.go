@@ -117,6 +117,7 @@ func TestMigracao006FundeDuplicatasDeNome(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Volta ao formato 5 e cria duplicatas exatas, como uma corrida antiga teria deixado.
+	reverter008(t, d)
 	if _, err := d.C.Exec("DROP INDEX uq_products_canonical_name"); err != nil {
 		t.Fatal(err)
 	}
@@ -207,8 +208,47 @@ func TestBackupPeriodicoSemanalERetencao(t *testing.T) {
 	}
 }
 
+// reverter009 desfaz a migration 009 (tabela de metas + chave da meta mensal) pelo mesmo
+// motivo: CREATE TABLE não é idempotente.
+func reverter009(t *testing.T, d *DB) {
+	t.Helper()
+	for _, q := range []string{
+		"DROP TABLE IF EXISTS category_budgets",
+		"DELETE FROM settings WHERE key='meta_mensal_centavos'",
+	} {
+		if _, err := d.C.Exec(q); err != nil {
+			t.Fatalf("reverter 009 (%s): %v", q, err)
+		}
+	}
+}
+
+// reverter008 desfaz o esquema da migration 008 (colunas, índice, tabela e views) para
+// que os testes possam reaplicá-la sobre dados plantados — ALTER ADD COLUMN não é
+// idempotente, então voltar o user_version sozinho não basta.
+func reverter008(t *testing.T, d *DB) {
+	t.Helper()
+	reverter009(t, d)
+	for _, q := range []string{
+		"DROP VIEW IF EXISTS v_price_history",
+		"DROP VIEW IF EXISTS v_monthly_category",
+		"DROP INDEX IF EXISTS idx_products_group",
+		"ALTER TABLE products DROP COLUMN group_id",
+		"ALTER TABLE products DROP COLUMN pack_size",
+		"ALTER TABLE products DROP COLUMN pack_unit",
+		"ALTER TABLE items DROP COLUMN novo_grupo_nome",
+		"ALTER TABLE items DROP COLUMN novo_pack_size",
+		"ALTER TABLE items DROP COLUMN novo_pack_unit",
+		"ALTER TABLE items DROP COLUMN novo_essencial",
+		"DROP TABLE item_groups",
+	} {
+		if _, err := d.C.Exec(q); err != nil {
+			t.Fatalf("reverter 008 (%s): %v", q, err)
+		}
+	}
+}
+
 // abrirNoFormato6 cria um banco atual e o devolve ao formato 6, como se fosse de uma
-// versão antiga: a próxima Abrir reaplica a 007 sobre os dados que o teste plantar.
+// versão antiga: a próxima Abrir reaplica a 007 e a 008 sobre os dados que o teste plantar.
 func abrirNoFormato6(t *testing.T) (*DB, string) {
 	t.Helper()
 	caminho := filepath.Join(t.TempDir(), "dados.db")
@@ -216,6 +256,7 @@ func abrirNoFormato6(t *testing.T) (*DB, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	reverter008(t, d)
 	if _, err := d.C.Exec("PRAGMA user_version = 6"); err != nil {
 		t.Fatal(err)
 	}
@@ -273,6 +314,72 @@ func TestMigracao007NormalizaUnidades(t *testing.T) {
 		if item != c.depois || produto != c.depois {
 			t.Errorf("%q: item=%q produto=%q, esperava %q", c.antes, item, produto, c.depois)
 		}
+	}
+}
+
+// TestMigracao008 aplica a 008 sobre um banco pré-populado no formato 7: dados antigos
+// não quebram, as colunas novas nascem com defaults e a view funciona com e sem pack_size.
+func TestMigracao008GruposEEmbalagens(t *testing.T) {
+	caminho := filepath.Join(t.TempDir(), "dados.db")
+	d, err := Abrir(caminho)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reverter008(t, d)
+	if _, err := d.C.Exec("PRAGMA user_version = 7"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.C.Exec(`INSERT INTO stores (id, name, nickname) VALUES (1, 'SUPERMERCADOS BH S.A', 'BH')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.C.Exec(`INSERT INTO products (id, canonical_name, default_unit) VALUES (1, 'Café Pilão 500g', 'un'), (2, 'Queijo Minas', 'kg')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.C.Exec(`INSERT INTO purchases (id, store_id, purchased_at, total_cents, source, status)
+		VALUES (1, 1, '2026-12-10T10:00', 5350, 'qrcode', 'confirmed')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.C.Exec(`INSERT INTO items (purchase_id, product_id, raw_name, quantity, unit, unit_price_cents, total_cents)
+		VALUES (1, 1, 'CAFE PILAO 500G', 2, 'un', 1800, 3600), (1, 2, 'QUEIJO MINAS', 0.35, 'kg', 5000, 1750)`); err != nil {
+		t.Fatal(err)
+	}
+	d.Fechar()
+
+	d2, err := Abrir(caminho)
+	if err != nil {
+		t.Fatalf("migration 008 falhou sobre dados do formato 7: %v", err)
+	}
+	defer d2.Fechar()
+	// Dados antigos intactos; colunas novas com defaults (sem grupo, sem embalagem).
+	var n int
+	var pack float64
+	var packUnit, novoGrupo string
+	if err := d2.C.QueryRow("SELECT COUNT(*), COALESCE(SUM(total_cents),0) FROM items").Scan(&n, &pack); err != nil || n != 2 || pack != 5350 {
+		t.Fatalf("itens antigos alterados: n=%d soma=%v (%v)", n, pack, err)
+	}
+	if err := d2.C.QueryRow("SELECT pack_size, pack_unit FROM products WHERE id=1").Scan(&pack, &packUnit); err != nil || pack != 0 || packUnit != "" {
+		t.Fatalf("defaults de embalagem errados: %v %q (%v)", pack, packUnit, err)
+	}
+	if err := d2.C.QueryRow("SELECT novo_grupo_nome FROM items LIMIT 1").Scan(&novoGrupo); err != nil || novoGrupo != "" {
+		t.Fatalf("default de novo_grupo_nome errado: %q (%v)", novoGrupo, err)
+	}
+	// Sem pack_size: café cai no preço por unidade da linha (3600/2 = 1800/un).
+	var base float64
+	var unidade string
+	if err := d2.C.QueryRow("SELECT base_unit_price_cents, base_unit FROM v_price_history WHERE product_id=1").Scan(&base, &unidade); err != nil || base != 1800 || unidade != "un" {
+		t.Fatalf("sem pack: base=%v %q (%v), esperava 1800 un", base, unidade, err)
+	}
+	// Com pack_size 500 g: 3600/(2*500)*1000 = 3600 ¢/kg; apelido do mercado na view.
+	if _, err := d2.C.Exec("UPDATE products SET pack_size=500, pack_unit='g' WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	var mercado string
+	if err := d2.C.QueryRow("SELECT base_unit_price_cents, base_unit, store_name FROM v_price_history WHERE product_id=1").Scan(&base, &unidade, &mercado); err != nil || base != 3600 || unidade != "kg" || mercado != "BH" {
+		t.Fatalf("com pack: base=%v %q mercado=%q (%v), esperava 3600 kg BH", base, unidade, mercado, err)
+	}
+	// Balança continua igual: 1750/0.35 = 5000 ¢/kg.
+	if err := d2.C.QueryRow("SELECT base_unit_price_cents, base_unit FROM v_price_history WHERE product_id=2").Scan(&base, &unidade); err != nil || base != 5000 || unidade != "kg" {
+		t.Fatalf("balança: base=%v %q (%v), esperava 5000 kg", base, unidade, err)
 	}
 }
 

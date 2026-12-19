@@ -123,7 +123,7 @@ func TestTicketMedioArredonda(t *testing.T) {
 	if r.TicketMedioCentavos != 101 {
 		t.Fatalf("ticket médio do mês = %d, esperava 101 (100,5 arredondado)", r.TicketMedioCentavos)
 	}
-	ranking, err := ana.RankingMercados()
+	ranking, err := ana.RankingMercados(0)
 	if err != nil || len(ranking) != 1 {
 		t.Fatalf("ranking: %v %v", ranking, err)
 	}

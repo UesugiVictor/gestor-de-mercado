@@ -111,6 +111,75 @@ func mustCarregar(t *testing.T, pasta string) config.Config {
 	return c
 }
 
+func TestTokenCapturaGeradoEPreservado(t *testing.T) {
+	app := novoAppTeste(t)
+	token := app.ObterConfig().TokenCaptura
+	if len(token) != 64 {
+		t.Fatalf("token não gerado na 1ª carga: %q", token)
+	}
+	if got := mustCarregar(t, app.pasta).TokenCaptura; got != token {
+		t.Fatalf("token não persistido no config.json: %q != %q", got, token)
+	}
+	// A tela de configurações não envia o token: salvar outras opções não pode apagá-lo.
+	c := configValida()
+	c.TokenCaptura = ""
+	if err := app.SalvarConfig(c); err != nil {
+		t.Fatal(err)
+	}
+	if got := app.ObterConfig().TokenCaptura; got != token {
+		t.Fatalf("token apagado em memória: %q", got)
+	}
+	if got := mustCarregar(t, app.pasta).TokenCaptura; got != token {
+		t.Fatalf("token apagado no disco: %q", got)
+	}
+}
+
+func TestSalvarConfigPortaCaptura(t *testing.T) {
+	app := novoAppTeste(t)
+	// 0 = manter a porta atual (a tela não envia o campo).
+	c := configValida()
+	c.PortaCaptura = 0
+	if err := app.SalvarConfig(c); err != nil {
+		t.Fatal(err)
+	}
+	if got := app.ObterConfig().PortaCaptura; got != config.PortaCapturaPadrao {
+		t.Fatalf("porta 0 deveria manter a atual: %d", got)
+	}
+	for _, porta := range []int{80, 1023, 65536, -1} {
+		c := configValida()
+		c.PortaCaptura = porta
+		if err := app.SalvarConfig(c); err == nil {
+			t.Errorf("porta %d deveria ser recusada", porta)
+		}
+	}
+	c = configValida()
+	c.PortaCaptura = 50000
+	if err := app.SalvarConfig(c); err != nil {
+		t.Fatalf("porta válida recusada: %v", err)
+	}
+	if got := mustCarregar(t, app.pasta).PortaCaptura; got != 50000 {
+		t.Fatalf("porta não persistida: %d", got)
+	}
+}
+
+func TestRegenerarTokenCaptura(t *testing.T) {
+	app := novoAppTeste(t)
+	antigo := app.ObterConfig().TokenCaptura
+	novo, err := app.RegenerarTokenCaptura()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(novo) != 64 || novo == antigo {
+		t.Fatalf("token novo inválido: %q", novo)
+	}
+	if got := app.ObterConfig().TokenCaptura; got != novo {
+		t.Fatalf("memória não atualizada: %q", got)
+	}
+	if got := mustCarregar(t, app.pasta).TokenCaptura; got != novo {
+		t.Fatalf("disco não atualizado: %q", got)
+	}
+}
+
 func TestSalvarConfigMensagemEmPortugues(t *testing.T) {
 	app := novoAppTeste(t)
 	c := configValida()

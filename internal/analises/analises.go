@@ -10,10 +10,11 @@ import (
 )
 
 type GastoCategoria struct {
-	CategoriaID int64  `json:"categoria_id"`
-	Nome        string `json:"nome"`
-	Cor         string `json:"cor"`
-	Centavos    int64  `json:"centavos"`
+	CategoriaID  int64  `json:"categoria_id"`
+	Nome         string `json:"nome"`
+	Cor          string `json:"cor"`
+	Centavos     int64  `json:"centavos"`
+	MetaCentavos int64  `json:"meta_centavos"` // 0 = sem meta definida para a categoria
 }
 
 type ResumoMes struct {
@@ -24,6 +25,9 @@ type ResumoMes struct {
 	TicketMedioCentavos int64            `json:"ticket_medio_centavos"`
 	PorCategoria        []GastoCategoria `json:"por_categoria"`
 	Ultimas             []compras.Resumo `json:"ultimas"`
+	Essencial           QuebraEssencial  `json:"essencial"`
+	MetaMensalCentavos  int64            `json:"meta_mensal_centavos"`
+	Media3MCentavos     int64            `json:"media_3m_centavos"`
 }
 
 type PontoPreco struct {
@@ -32,13 +36,6 @@ type PontoPreco struct {
 	PrecoBaseCentavos float64 `json:"preco_base_centavos"`
 	UnidadeBase       string  `json:"unidade_base"`
 	PrecoUnitCentavos int64   `json:"preco_unit_centavos"`
-}
-
-type EstatMercado struct {
-	MercadoNome   string `json:"mercado_nome"`
-	NumCompras    int    `json:"num_compras"`
-	TotalCentavos int64  `json:"total_centavos"`
-	TicketMedio   int64  `json:"ticket_medio"`
 }
 
 type Servico struct{ C *sql.DB }
@@ -114,11 +111,27 @@ func (s *Servico) ResumoDoMes(mes string) (ResumoMes, error) {
 		return r, err
 	}
 	r.Ultimas = ultimas
+	// Metas e padrões (Fase 4): só ENRIQUECEM o resumo — os valores das barras e a barra
+	// "Não detalhado" ficam intactos (invariante Σ barras − desconto = total pago).
+	metas, err := s.ObterMetas()
+	if err != nil {
+		return r, err
+	}
+	r.MetaMensalCentavos = metas.MensalCentavos
+	for i := range r.PorCategoria {
+		r.PorCategoria[i].MetaCentavos = metas.PorCategoria[r.PorCategoria[i].CategoriaID]
+	}
+	if r.Essencial, err = s.quebraEssencialDoMes(mes); err != nil {
+		return r, err
+	}
+	if r.Media3MCentavos, err = s.mediaMesesAnteriores(mes, 3); err != nil {
+		return r, err
+	}
 	return r, nil
 }
 
 func (s *Servico) ultimasDoMes(mes string, limite int) ([]compras.Resumo, error) {
-	rows, err := s.C.Query(`SELECT p.id, p.purchased_at, COALESCE(st.name,''), p.total_cents, p.status, p.source,
+	rows, err := s.C.Query(`SELECT p.id, p.purchased_at, COALESCE(NULLIF(st.nickname,''), st.name, ''), p.total_cents, p.status, p.source,
 		(SELECT COUNT(*) FROM items i WHERE i.purchase_id=p.id)
 		FROM purchases p LEFT JOIN stores st ON st.id = p.store_id
 		WHERE p.status='confirmed' AND strftime('%Y-%m', p.purchased_at)=?
@@ -156,23 +169,23 @@ func (s *Servico) HistoricoPrecos(produtoID int64) ([]PontoPreco, error) {
 	return lista, rows.Err()
 }
 
-func (s *Servico) RankingMercados() ([]EstatMercado, error) {
-	rows, err := s.C.Query(`SELECT COALESCE(st.name,'(sem mercado)'), COUNT(*), COALESCE(SUM(p.total_cents),0)
-		FROM purchases p LEFT JOIN stores st ON st.id = p.store_id
-		WHERE p.status='confirmed'
-		GROUP BY st.id ORDER BY SUM(p.total_cents) DESC`)
+// HistoricoPrecosGrupo lista as observações de todas as marcas do grupo, da mais recente
+// para a mais antiga (o comparativo por mercado se apoia nesta mesma view).
+func (s *Servico) HistoricoPrecosGrupo(grupoID int64) ([]PontoPrecoGrupo, error) {
+	rows, err := s.C.Query(`SELECT purchased_at, COALESCE(store_name,''), canonical_name,
+		base_unit_price_cents, base_unit, total_cents
+		FROM v_price_history WHERE group_id=? ORDER BY purchased_at DESC, purchase_id DESC`, grupoID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	lista := []EstatMercado{}
+	lista := []PontoPrecoGrupo{}
 	for rows.Next() {
-		var e EstatMercado
-		if err := rows.Scan(&e.MercadoNome, &e.NumCompras, &e.TotalCentavos); err != nil {
+		var p PontoPrecoGrupo
+		if err := rows.Scan(&p.Data, &p.MercadoNome, &p.ProdutoNome, &p.PrecoBaseCentavos, &p.UnidadeBase, &p.TotalCentavos); err != nil {
 			return nil, err
 		}
-		e.TicketMedio = mediaArredondada(e.TotalCentavos, e.NumCompras)
-		lista = append(lista, e)
+		lista = append(lista, p)
 	}
 	return lista, rows.Err()
 }
